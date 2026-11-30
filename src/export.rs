@@ -72,24 +72,33 @@ fn rotate_at(at: &mut Sexp, r: f64) {
     }
 }
 
+/// items whose (at x y [angle]) takes an angle; KiCad rejects one anywhere else, e.g. on a via
+const ANGLED_AT: &[&str] = &["gr_text", "fp_text", "property"];
+
 /// transform every absolute point in the subtree
 fn transform_abs(n: &mut Sexp, xf: &Xform) {
-    if let Some(name) = n.name().map(|s| s.to_string()) {
+    transform_abs_in(n, xf, false);
+}
+
+fn transform_abs_in(n: &mut Sexp, xf: &Xform, angled: bool) {
+    let name = n.name().map(|s| s.to_string());
+    if let Some(name) = &name {
         if POINT_NODES.contains(&name.as_str()) {
             if let (Some(x), Some(y)) = (n.f64_at(1), n.f64_at(2)) {
                 let (nx, ny) = xf.pt((x, y));
                 n.set(1, Sexp::num(nx));
                 n.set(2, Sexp::num(ny));
-                if name == "at" {
+                if name == "at" && angled {
                     rotate_at(n, xf.rot());
                 }
                 return;
             }
         }
     }
+    let angled = name.as_deref().is_some_and(|s| ANGLED_AT.contains(&s));
     if let Some(v) = n.children_mut() {
         for c in v.iter_mut() {
-            transform_abs(c, xf);
+            transform_abs_in(c, xf, angled);
         }
     }
 }
@@ -860,6 +869,29 @@ mod tests {
                 std::fs::write(std::path::Path::new(&dir).join(format!("{name}.kicad_pcb")), &text).unwrap();
             }
         }
+    }
+
+    #[test]
+    fn rotation_adds_no_angle_to_vias() {
+        // KiCad refuses to load a board with (via (at x y angle)); texts do take the angle
+        let (src, o) = demo();
+        let extra = r#"(via (at 5 5) (size 0.6) (drill 0.3) (layers "F.Cu" "B.Cu") (net 0) (uuid "0ef60780-e1fa-43a4-8f4d-f1a075b78cab"))
+            (gr_text "ROT" (at 5 5) (layer "F.SilkS") (uuid "26d52f20-e921-4b25-9d45-676e2200f40a") (effects (font (size 1 1) (thickness 0.15)))))"#;
+        let src = format!("{}{extra}", &src[..src.trim_end().len() - 1]);
+        let cfg = PanelConfig { rotation: 90, ..Default::default() };
+        let p = panel::build(&o, &cfg);
+        let sep = panel::separation(&p, &cfg);
+        let f = panel::features(&p, &cfg, &sep.vcuts, "demo");
+        let (text, _) = export(&src, &p, &cfg, &sep, &f).unwrap();
+        let re = crate::sexpr::parse(&text).unwrap();
+        let vias: Vec<&Sexp> = re.children_named("via").collect();
+        assert_eq!(vias.len(), p.boards.len());
+        for v in vias {
+            assert_eq!(v.child("at").unwrap().children().len(), 3, "via with an angle");
+        }
+        let rot: Vec<f64> = re.children_named("gr_text").filter(|t| t.atom(1) == Some("ROT")).map(|t| t.child("at").unwrap().f64_at(3).unwrap()).collect();
+        assert_eq!(rot.len(), p.boards.len());
+        assert!(rot.iter().all(|a| *a == 90.0 || *a == 270.0), "{rot:?}");
     }
 
     #[test]
