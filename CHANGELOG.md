@@ -1,5 +1,9 @@
 # Changelog
 
+## 1.0.1
+
+- Fixed: panels exported with a board rotation other than 0° could not be opened in KiCad ("Expecting ')'") when the board contained vias
+
 ## 1.0.0
 
 First stable release.

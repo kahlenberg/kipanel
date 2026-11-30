@@ -10,7 +10,7 @@
   "resources": { "homepage": "https://github.com/kahlenberg/kipanel" },
   "versions": [
     {
-      "version": "1.0.0",
+      "version": "1.0.1",
       "status": "stable",
       "kicad_version": "9.0",
       "platforms": ["@PLATFORM@"],
