@@ -327,7 +327,7 @@ mod tests {
     use super::*;
 
     fn rect(w: f64, h: f64) -> Outline {
-        Outline { loops: vec![vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]], open: vec![], min: (0.0, 0.0), max: (w, h), separate: 0 }
+        Outline { loops: vec![vec![(0.0, 0.0), (w, 0.0), (w, h), (0.0, h)]], open: vec![], min: (0.0, 0.0), max: (w, h), separate: 0, circle: None }
     }
 
     fn problems(o: &Outline, c: &PanelConfig) -> Vec<String> {
@@ -382,6 +382,7 @@ mod tests {
             min: (0.0, 0.0),
             max: (30.0, 20.0),
             separate: 0,
+            circle: None,
         };
         let c = PanelConfig { cols: 1, tab_width: 6.0, tab_width_lr: 6.0, ..Default::default() };
         let (f, _) = fixes(&o, &c);

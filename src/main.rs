@@ -134,7 +134,10 @@ fn load_board_file(path: &std::path::Path) -> Result<BoardInfo, String> {
     let root = sexpr::parse(&text)?;
     let outline = board::extract_outline(&root)?;
     let stem = path.file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| "board".into());
-    let status = format!("File mode  ·  {stem}  ·  board {:.2} × {:.2} mm", outline.width(), outline.height());
+    let mut status = format!("File mode  ·  {stem}  ·  board {:.2} × {:.2} mm", outline.width(), outline.height());
+    if let Some((_, r)) = outline.circle {
+        status += &format!("  ·  圆形板 Ø {:.2} mm", 2.0 * r);
+    }
     Ok(BoardInfo { thickness: board_thickness(&root), status, outline, text, stem, project_dir: path.parent().map(|p| p.to_path_buf()), pcbnew: None })
 }
 
@@ -182,6 +185,9 @@ fn load_board() -> Result<BoardInfo, String> {
         outline.width(),
         outline.height()
     );
+    if let Some((_, r)) = outline.circle {
+        status += &format!("  ·  圆形板 Ø {:.2} mm", 2.0 * r);
+    }
     if !outline.open.is_empty() {
         status += &format!("\n⚠ {} open outline segment(s)", outline.open.len());
     }
@@ -475,7 +481,8 @@ impl App {
         let (tx, rx) = std::sync::mpsc::channel();
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = tools::board_glb(&cli, &src, dir.as_deref(), &stem).and_then(|b| gl3d::load_glb(&b));
+            let masks = crate::sexpr::parse(&src).map(|r| board::footprint_masks(&r)).unwrap_or_default();
+            let res = tools::board_glb(&cli, &src, dir.as_deref(), &stem).and_then(|b| gl3d::load_glb_with_masks(&b, &masks));
             let _ = tx.send(res);
             ctx.request_repaint();
         });
@@ -1203,6 +1210,48 @@ impl App {
                 _ => (String::new(), DIM),
             };
             painter.text(area.right_center() + Vec2::new(12.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(13.5), col);
+
+            // 3D model visibility toggles, matching KiCad's 3D viewer menu:
+            // 通孔 / 贴片 / 虚拟 / POS 文件外 / DNP
+            let counts = self.gl3d.counts();
+            let visible = self.gl3d.visible_mask();
+            let bar = Rect::from_min_size(rect.min + Vec2::new(10.0, 46.0), egui::vec2(598.0, 28.0));
+            painter.rect_filled(bar, 6.0, Color32::from_rgb(27, 30, 36));
+            painter.text(
+                Pos2::new(bar.min.x + 8.0, bar.center().y),
+                egui::Align2::LEFT_CENTER,
+                "3D 元件",
+                egui::FontId::proportional(12.5),
+                MUTED,
+            );
+            let mut x = bar.min.x + 62.0;
+            for (k, kind) in board::CompKind::ALL.iter().enumerate() {
+                let on = visible & kind.bit() != 0;
+                let label = format!("{} {} {}", if on { "✔" } else { "✕" }, kind.label(), counts[k]);
+                let w = 80.0;
+                let r = Rect::from_min_size(Pos2::new(x, bar.min.y + 3.0), egui::vec2(w, 22.0));
+                let b = egui::Button::new(egui::RichText::new(label).size(12.0).color(if on { OK_TEXT } else { ERR_TEXT }))
+                    .min_size(egui::vec2(w, 22.0))
+                    .fill(if on { Color32::from_rgb(40, 76, 58) } else { Color32::from_rgb(64, 42, 46) });
+                if ui.put(r, b).on_hover_text(kind.tip()).clicked() {
+                    self.gl3d.toggle(*kind);
+                }
+                x += w + 5.0;
+            }
+            for (label, tip, show) in [
+                ("全部", "显示所有类型的 3D 元件", true),
+                ("全隐", "隐藏所有类型的 3D 元件", false),
+            ] {
+                let w = 48.0;
+                let r = Rect::from_min_size(Pos2::new(x, bar.min.y + 3.0), egui::vec2(w, 22.0));
+                if ui.put(r, egui::Button::new(egui::RichText::new(label).size(12.0)).min_size(egui::vec2(w, 22.0)))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    if show { self.gl3d.show_all() } else { self.gl3d.hide_all() }
+                }
+                x += w + 5.0;
+            }
         }
     }
 

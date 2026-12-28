@@ -1,5 +1,11 @@
 # Changelog
 
+## 1.1.0
+
+- 3D 预览新增与 KiCad 3D 查看器一致的元件显示开关：通孔 / 贴片 / 虚拟（虚设）/ POS 文件外 / DNP 模型，可单独隐藏或一键全部显示/隐藏；支持同一封装属于多个类别（如贴片 + DNP）
+- 新增圆形 PCB 板拼版支持：自动识别圆形 Edge.Cuts，在每块板四边中心生成连接桥（含鼠标咬合/断裂线），V-cut 模式自动补连接桥，保证拼版轮廓连通
+- 状态栏显示圆形板直径，并给出圆形板间距与连接桥宽度提示
+
 ## 1.0.1
 
 - Fixed: panels exported with a board rotation other than 0° could not be opened in KiCad ("Expecting ')'") when the board contained vias

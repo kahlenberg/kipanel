@@ -971,7 +971,7 @@ mod tests {
                 l.push((c.0 + r * a.cos(), c.1 + r * a.sin()));
             }
         }
-        let o = crate::board::Outline { loops: vec![l], open: vec![], min: (0.0, 0.0), max: (w, h), separate: 0 };
+        let o = crate::board::Outline { loops: vec![l], open: vec![], min: (0.0, 0.0), max: (w, h), separate: 0, circle: None };
         // top / bottom tabs a hair wider than the straight part of the edge: they would only fit
         // if the first arc segments counted as straight, and must therefore not be placed at all
         let cfg = PanelConfig { rows: 2, cols: 2, tab_width: w - 2.0 * r + 0.08, tabs_h: 1, tabs_v: 1, ..Default::default() };

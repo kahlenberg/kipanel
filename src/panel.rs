@@ -555,6 +555,8 @@ pub struct Panel {
     pub board_size: (f64, f64),
     /// outer outline is (nearly) a rectangle
     pub rectangular: bool,
+    /// outer outline is a circle (round PCB): connect the copies with central bridges
+    pub round: bool,
     pub rot_center: Pt,
     /// actual rail widths (after min-size growth), 0 if absent
     pub rail_tb_w: f64,
@@ -754,6 +756,7 @@ pub fn build(o: &Outline, cfg: &PanelConfig) -> Panel {
         cols,
         board_size: (bw, bh),
         rectangular,
+        round: o.circle.is_some(),
         rot_center: c,
         rail_tb_w: if tb { rail_tb } else { 0.0 },
         rail_lr_w: if lr { rail_lr } else { 0.0 },
@@ -1145,6 +1148,64 @@ fn intersect(a: &[(f64, f64)], b: &[(f64, f64)]) -> Vec<(f64, f64)> {
     out
 }
 
+/// Distance from the bounding-box edge to the circle at `off` from the centreline.
+/// A tab of width `w` centred on the centreline needs to overlap the circle by this much.
+fn circle_inset(r: f64, half_w: f64) -> f64 {
+    if half_w >= r {
+        return r;
+    }
+    r - (r * r - half_w * half_w).sqrt()
+}
+
+/// Feasible tab span (along the bbox edge) for one central bridge on a round board.
+/// `tab_centers` turns this into a single centre at `r` (the centreline).
+fn round_usable(r: f64, w: f64) -> Vec<(f64, f64)> {
+    if w / 2.0 < r - 0.3 {
+        vec![(r - w / 2.0, r + w / 2.0)]
+    } else {
+        vec![]
+    }
+}
+
+/// One central substrate bridge from a round board along `side`, length `len` between bbox edges.
+fn round_bridge(b: &Placed, side: usize, len: f64, w: f64) -> RectMm {
+    let r = b.bbox.w() / 2.0;
+    let inset = circle_inset(r, w / 2.0) + 0.3;
+    let (x0, y0) = b.bbox.min;
+    let (x1, y1) = b.bbox.max;
+    let c = r;
+    match side {
+        RIGHT => RectMm::new(x1 - inset, y0 + c - w / 2.0, x1 + len.max(0.0) + inset, y0 + c + w / 2.0),
+        LEFT => RectMm::new(x0 - len.max(0.0) - inset, y0 + c - w / 2.0, x0 + inset, y0 + c + w / 2.0),
+        BOTTOM => RectMm::new(x0 + c - w / 2.0, y1 - inset, x0 + c + w / 2.0, y1 + len.max(0.0) + inset),
+        _ => RectMm::new(x0 + c - w / 2.0, y0 - len.max(0.0) - inset, x0 + c + w / 2.0, y0 + inset),
+    }
+}
+
+/// Round boards have no straight edges to V-cut against: add central bridges between every
+/// pair of boards and to the rails so the exported panel outline stays one connected piece.
+fn round_fills(p: &Panel, cfg: &PanelConfig, s: &mut Sep) {
+    let (tb, lr) = (cfg.framing.has_tb(), cfg.framing.has_lr());
+    for b in &p.boards {
+        if b.col + 1 < p.cols {
+            s.fills.push(round_bridge(b, RIGHT, p.col_gaps[b.col as usize], cfg.tab_width_lr));
+        } else if lr {
+            s.fills.push(round_bridge(b, RIGHT, cfg.rail_space, cfg.tab_width_lr));
+        }
+        if b.col == 0 && lr {
+            s.fills.push(round_bridge(b, LEFT, cfg.rail_space, cfg.tab_width_lr));
+        }
+        if b.row + 1 < p.rows {
+            s.fills.push(round_bridge(b, BOTTOM, p.row_gaps[b.row as usize], cfg.tab_width));
+        } else if tb {
+            s.fills.push(round_bridge(b, BOTTOM, cfg.rail_space, cfg.tab_width));
+        }
+        if b.row == 0 && tb {
+            s.fills.push(round_bridge(b, TOP, cfg.rail_space, cfg.tab_width));
+        }
+    }
+}
+
 // ---------------------------------------------------------------- separation
 
 #[derive(Clone, Debug)]
@@ -1251,7 +1312,10 @@ fn vcut(p: &Panel, cfg: &PanelConfig) -> Sep {
             p.size.0, p.size.1
         ));
     }
-    if !p.rectangular {
+    if p.round {
+        round_fills(p, cfg, &mut s);
+        s.warnings.push("圆形板：V-cut 沿外接矩形切线，已自动添加中心连接桥保证拼版连接；建议间距 ≥ 2 mm，或使用“Tabs + mousebites”。".into());
+    } else if !p.rectangular {
         s.warnings.push("Board is not rectangular: only bounding-box edges are V-cut, all other edges (notches, arcs, shoulders) are milled by the fab.".into());
     }
     s
@@ -1267,6 +1331,12 @@ struct EdgeTabs<'a> {
     /// the far end touches another board: cut there too
     far_cut: bool,
     target: &'static str,
+    /// round board: how far the tab reaches past the near / far bbox edges
+    near_ext: f64,
+    far_ext: f64,
+    /// round board: how far the near / far cut lines sit inside the bbox edges
+    near_cut: f64,
+    far_cut_off: f64,
 }
 
 fn tabs(p: &Panel, cfg: &PanelConfig) -> Sep {
@@ -1277,9 +1347,17 @@ fn tabs(p: &Panel, cfg: &PanelConfig) -> Sep {
     let longest = |v: &[(f64, f64)]| v.iter().map(|(a, b)| b - a).fold(0.0_f64, f64::max);
     let mut missing: Vec<String> = Vec::new();
     let mut too_narrow: Vec<f64> = Vec::new();
+    let r = p.board_size.0 / 2.0;
+    let tab_w = |side: usize| if side == TOP || side == BOTTOM { cfg.tab_width } else { cfg.tab_width_lr };
+    let usable = |b: &Placed, side: usize| -> Vec<(f64, f64)> {
+        if p.round { round_usable(r, tab_w(side)) } else { b.sides[side].clone() }
+    };
+    let overlap = |side: usize| if p.round { circle_inset(r, tab_w(side) / 2.0) + 0.3 } else { 0.0 };
+    let chord = |side: usize| if p.round { circle_inset(r, tab_w(side) / 2.0) } else { 0.0 };
+    let rail_overlap = if p.round { 0.3 } else { 0.0 };
 
     let mut place = |s: &mut Sep, e: EdgeTabs| {
-        if e.len <= ETOL {
+        if e.len <= ETOL && !p.round {
             return;
         }
         let horiz_edge = e.side == TOP || e.side == BOTTOM;
@@ -1306,19 +1384,35 @@ fn tabs(p: &Panel, cfg: &PanelConfig) -> Sep {
             let (rect, near, far): (RectMm, (Pt, Pt, Pt), (Pt, Pt, Pt)) = match e.side {
                 RIGHT => {
                     let (a, b) = (y0 + c - w / 2.0, y0 + c + w / 2.0);
-                    (RectMm::new(x1, a, x1 + e.len, b), ((x1, a), (x1, b), (-1.0, 0.0)), ((x1 + e.len, a), (x1 + e.len, b), (1.0, 0.0)))
+                    (
+                        RectMm::new(x1 - e.near_ext, a, x1 + e.len + e.far_ext, b),
+                        ((x1 - e.near_cut, a), (x1 - e.near_cut, b), (-1.0, 0.0)),
+                        ((x1 + e.len + e.far_cut_off, a), (x1 + e.len + e.far_cut_off, b), (1.0, 0.0)),
+                    )
                 }
                 LEFT => {
                     let (a, b) = (y0 + c - w / 2.0, y0 + c + w / 2.0);
-                    (RectMm::new(x0 - e.len, a, x0, b), ((x0, a), (x0, b), (1.0, 0.0)), ((x0 - e.len, a), (x0 - e.len, b), (-1.0, 0.0)))
+                    (
+                        RectMm::new(x0 - e.len - e.far_ext, a, x0 + e.near_ext, b),
+                        ((x0 + e.near_cut, a), (x0 + e.near_cut, b), (1.0, 0.0)),
+                        ((x0 - e.len - e.far_cut_off, a), (x0 - e.len - e.far_cut_off, b), (-1.0, 0.0)),
+                    )
                 }
                 BOTTOM => {
                     let (a, b) = (x0 + c - w / 2.0, x0 + c + w / 2.0);
-                    (RectMm::new(a, y1, b, y1 + e.len), ((a, y1), (b, y1), (0.0, -1.0)), ((a, y1 + e.len), (b, y1 + e.len), (0.0, 1.0)))
+                    (
+                        RectMm::new(a, y1 - e.near_ext, b, y1 + e.len + e.far_ext),
+                        ((a, y1 - e.near_cut), (b, y1 - e.near_cut), (0.0, -1.0)),
+                        ((a, y1 + e.len + e.far_cut_off), (b, y1 + e.len + e.far_cut_off), (0.0, 1.0)),
+                    )
                 }
                 _ => {
                     let (a, b) = (x0 + c - w / 2.0, x0 + c + w / 2.0);
-                    (RectMm::new(a, y0 - e.len, b, y0), ((a, y0), (b, y0), (0.0, 1.0)), ((a, y0 - e.len), (b, y0 - e.len), (0.0, -1.0)))
+                    (
+                        RectMm::new(a, y0 - e.len - e.far_ext, b, y0 + e.near_ext),
+                        ((a, y0 + e.near_cut), (b, y0 + e.near_cut), (0.0, 1.0)),
+                        ((a, y0 - e.len - e.far_cut_off), (b, y0 - e.len - e.far_cut_off), (0.0, -1.0)),
+                    )
                 }
             };
             s.tabs.push(rect);
@@ -1350,23 +1444,42 @@ fn tabs(p: &Panel, cfg: &PanelConfig) -> Sep {
     for (i, b) in p.boards.iter().enumerate() {
         let no = i + 1;
         let (tb, lr) = (cfg.framing.has_tb(), cfg.framing.has_lr());
+        macro_rules! edge {
+            ($b:expr, $no:expr, $side:expr, $len:expr, $far_cut:expr, $target:expr) => {{
+                let (b, side, far_cut) = ($b, $side, $far_cut);
+                EdgeTabs {
+                    board: b,
+                    board_no: $no,
+                    side,
+                    len: $len,
+                    usable: usable(b, side),
+                    far_cut,
+                    target: $target,
+                    near_ext: overlap(side),
+                    far_ext: if far_cut { overlap(side) } else { rail_overlap },
+                    near_cut: chord(side),
+                    far_cut_off: chord(side),
+                }
+            }};
+        }
         // ---- right: neighbour board (direct or via backbone) or right rail
         if b.col + 1 < p.cols {
             let n = &p.boards[idx(b.row, b.col + 1)];
             let gap = p.col_gaps[b.col as usize];
             if p.col_bone[b.col as usize] {
                 let half = (gap - cfg.bone_cols) / 2.0;
-                place(&mut s, EdgeTabs { board: b, board_no: no, side: RIGHT, len: half, usable: b.sides[RIGHT].clone(), far_cut: false, target: "backbone" });
-                place(&mut s, EdgeTabs { board: n, board_no: no + 1, side: LEFT, len: half, usable: n.sides[LEFT].clone(), far_cut: false, target: "backbone" });
+                place(&mut s, EdgeTabs { far_ext: rail_overlap, far_cut_off: 0.0, ..edge!(b, no, RIGHT, half, false, "backbone") });
+                place(&mut s, EdgeTabs { board_no: no + 1, far_ext: rail_overlap, far_cut_off: 0.0, ..edge!(n, no + 1, LEFT, half, false, "backbone") });
             } else {
-                place(&mut s, EdgeTabs { board: b, board_no: no, side: RIGHT, len: gap, usable: intersect(&b.sides[RIGHT], &n.sides[LEFT]), far_cut: true, target: "next board" });
+                let u = if p.round { usable(b, RIGHT) } else { intersect(&b.sides[RIGHT], &n.sides[LEFT]) };
+                place(&mut s, EdgeTabs { usable: u, ..edge!(b, no, RIGHT, gap, true, "next board") });
             }
         } else if lr {
-            place(&mut s, EdgeTabs { board: b, board_no: no, side: RIGHT, len: cfg.rail_space, usable: b.sides[RIGHT].clone(), far_cut: false, target: "rail" });
+            place(&mut s, edge!(b, no, RIGHT, cfg.rail_space, false, "rail"));
         }
         // ---- left rail
         if b.col == 0 && lr {
-            place(&mut s, EdgeTabs { board: b, board_no: no, side: LEFT, len: cfg.rail_space, usable: b.sides[LEFT].clone(), far_cut: false, target: "rail" });
+            place(&mut s, edge!(b, no, LEFT, cfg.rail_space, false, "rail"));
         }
         // ---- bottom: neighbour board (direct or via backbone) or bottom rail
         if b.row + 1 < p.rows {
@@ -1375,17 +1488,18 @@ fn tabs(p: &Panel, cfg: &PanelConfig) -> Sep {
             let gap = p.row_gaps[b.row as usize];
             if p.row_bone[b.row as usize] {
                 let half = (gap - cfg.bone_rows) / 2.0;
-                place(&mut s, EdgeTabs { board: b, board_no: no, side: BOTTOM, len: half, usable: b.sides[BOTTOM].clone(), far_cut: false, target: "backbone" });
-                place(&mut s, EdgeTabs { board: n, board_no: ni + 1, side: TOP, len: half, usable: n.sides[TOP].clone(), far_cut: false, target: "backbone" });
+                place(&mut s, EdgeTabs { far_ext: rail_overlap, far_cut_off: 0.0, ..edge!(b, no, BOTTOM, half, false, "backbone") });
+                place(&mut s, EdgeTabs { board_no: ni + 1, far_ext: rail_overlap, far_cut_off: 0.0, ..edge!(n, ni + 1, TOP, half, false, "backbone") });
             } else {
-                place(&mut s, EdgeTabs { board: b, board_no: no, side: BOTTOM, len: gap, usable: intersect(&b.sides[BOTTOM], &n.sides[TOP]), far_cut: true, target: "next board" });
+                let u = if p.round { usable(b, BOTTOM) } else { intersect(&b.sides[BOTTOM], &n.sides[TOP]) };
+                place(&mut s, EdgeTabs { usable: u, ..edge!(b, no, BOTTOM, gap, true, "next board") });
             }
         } else if tb {
-            place(&mut s, EdgeTabs { board: b, board_no: no, side: BOTTOM, len: cfg.rail_space, usable: b.sides[BOTTOM].clone(), far_cut: false, target: "rail" });
+            place(&mut s, edge!(b, no, BOTTOM, cfg.rail_space, false, "rail"));
         }
         // ---- top rail
         if b.row == 0 && tb {
-            place(&mut s, EdgeTabs { board: b, board_no: no, side: TOP, len: cfg.rail_space, usable: b.sides[TOP].clone(), far_cut: false, target: "rail" });
+            place(&mut s, edge!(b, no, TOP, cfg.rail_space, false, "rail"));
         }
     }
 
@@ -1398,7 +1512,12 @@ fn tabs(p: &Panel, cfg: &PanelConfig) -> Sep {
     if min_gap < cfg.mill_d - ETOL {
         s.warnings.push(format!("⚠ Gap {min_gap:.2} mm is smaller than the router Ø {:.2} mm — the fab cannot mill between the boards.", cfg.mill_d));
     }
-    if !missing.is_empty() {
+    if p.round {
+        s.warnings.push("圆形板：已在每块板四边中心自动添加连接桥（圆形无直边可放多个 tab）；建议间距 ≥ 铣刀直径。".into());
+        if !missing.is_empty() {
+            s.warnings.push("⚠ 圆形板连接桥宽度过大（需小于板半径）：请减小 tab 宽度。".into());
+        }
+    } else if !missing.is_empty() {
         let w = too_narrow.iter().copied().fold(0.0_f64, f64::max);
         s.warnings.push(format!(
             "⚠ No straight section ≥ {w:.2} mm (tab width) on {} edge(s) — no tab placed there:\n  • {}\nReduce tab width below the longest straight length.",
@@ -1486,6 +1605,7 @@ mod tests {
             min: (0.0, 0.0),
             max: (w, h),
             separate: 0,
+            circle: None,
         }
     }
 
@@ -1547,6 +1667,7 @@ mod tests {
             min: (0.0, 0.0),
             max: (10.0, 20.0),
             separate: 0,
+            circle: None,
         };
         let cfg = PanelConfig { cols: 1, tab_width: 3.0, tabs_h: 1, ..Default::default() };
         let p = build(&o, &cfg);
@@ -1566,6 +1687,7 @@ mod tests {
             min: (0.0, 0.0),
             max: (10.0, 20.0),
             separate: 0,
+            circle: None,
         };
         let cfg = PanelConfig { cols: 2, alternation: Alternation::Cols, ..Default::default() };
         let p = build(&o, &cfg);
@@ -1695,6 +1817,44 @@ mod tests {
         // L shape
         let l = vec![(0.0, 0.0), (2.0, 0.0), (2.0, 1.0), (1.0, 1.0), (1.0, 2.0), (0.0, 2.0)];
         assert_eq!(triangulate(&l).len(), 4);
+    }
+
+    fn circle_outline(r: f64) -> Outline {
+        let c = (r, r);
+        let loop_pts: Vec<Pt> = (0..180)
+            .map(|i| {
+                let a = std::f64::consts::TAU * i as f64 / 180.0;
+                (c.0 + r * a.cos(), c.1 + r * a.sin())
+            })
+            .collect();
+        Outline { loops: vec![loop_pts], open: vec![], min: (0.0, 0.0), max: (2.0 * r, 2.0 * r), separate: 0, circle: Some((c, r)) }
+    }
+
+    #[test]
+    fn round_boards_get_central_bridges() {
+        let o = circle_outline(15.0);
+        let cfg = PanelConfig { rows: 2, cols: 2, hspace: 3.0, vspace: 3.0, framing: Framing::Frame, ..Default::default() };
+        let p = build(&o, &cfg);
+        assert!(p.round);
+        let s = separation(&p, &cfg);
+        // 2x2 with a full frame: 12 bridges (4 internal + 8 to the rails)
+        assert_eq!(s.tabs.len(), 12);
+        assert!(!s.holes.is_empty());
+        // every bridge reaches past the bbox edge of its board (overlaps the circle)
+        assert!(s.tabs.iter().all(|t| t.w() > 0.5 && t.h() > 0.5));
+        let mp = crate::export::panel_outline(&p, &s, &cfg);
+        assert_eq!(mp.0.len(), 1, "round panel must be one connected polygon");
+    }
+
+    #[test]
+    fn round_boards_vcut_stay_connected() {
+        let o = circle_outline(15.0);
+        let cfg = PanelConfig { rows: 1, cols: 2, hspace: 2.0, sep: Separation::VCut, framing: Framing::RailsTB, ..Default::default() };
+        let p = build(&o, &cfg);
+        let s = separation(&p, &cfg);
+        assert!(!s.fills.is_empty());
+        let mp = crate::export::panel_outline(&p, &s, &cfg);
+        assert_eq!(mp.0.len(), 1, "V-cut round panel must be one connected polygon");
     }
 }
 
