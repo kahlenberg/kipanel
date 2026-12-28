@@ -82,20 +82,59 @@ pub fn prefs_path() -> Option<std::path::PathBuf> {
     base.map(|d| d.join("KiPanel").join("preferences.json"))
 }
 
-pub fn load_pref() -> LangPref {
-    let Some(p) = prefs_path() else { return LangPref::default() };
-    let Ok(s) = std::fs::read_to_string(p) else { return LangPref::default() };
-    serde_json::from_str::<LangPref>(&s).unwrap_or_default()
+/// Contents of preferences.json. Older releases stored just the language string
+/// (`"Chinese"`); that form is still accepted on read and upgraded on the next write.
+#[derive(Serialize, Deserialize, Default)]
+struct PrefsFile {
+    #[serde(default)]
+    language: LangPref,
+    /// 3D component visibility bar starts collapsed
+    #[serde(default)]
+    comp_bar_collapsed: bool,
 }
 
-pub fn save_pref(pref: LangPref) {
+fn parse_prefs(s: &str) -> PrefsFile {
+    if let Ok(f) = serde_json::from_str::<PrefsFile>(s) {
+        return f;
+    }
+    // legacy: a bare language string
+    PrefsFile { language: serde_json::from_str::<LangPref>(s).unwrap_or_default(), comp_bar_collapsed: false }
+}
+
+fn read_prefs() -> PrefsFile {
+    let Some(p) = prefs_path() else { return PrefsFile::default() };
+    let Ok(s) = std::fs::read_to_string(p) else { return PrefsFile::default() };
+    parse_prefs(&s)
+}
+
+fn write_prefs(f: &PrefsFile) {
     let Some(p) = prefs_path() else { return };
     if let Some(dir) = p.parent() {
         let _ = std::fs::create_dir_all(dir);
     }
-    if let Ok(s) = serde_json::to_string_pretty(&pref) {
+    if let Ok(s) = serde_json::to_string_pretty(f) {
         let _ = std::fs::write(&p, s);
     }
+}
+
+pub fn load_pref() -> LangPref {
+    read_prefs().language
+}
+
+pub fn save_pref(pref: LangPref) {
+    let mut f = read_prefs();
+    f.language = pref;
+    write_prefs(&f);
+}
+
+pub fn load_comp_bar_collapsed() -> bool {
+    read_prefs().comp_bar_collapsed
+}
+
+pub fn save_comp_bar_collapsed(v: bool) {
+    let mut f = read_prefs();
+    f.comp_bar_collapsed = v;
+    write_prefs(&f);
 }
 
 thread_local! {
@@ -287,6 +326,13 @@ macro_rules! fmt_tr {
             format!("拼版 {:.2} × {:.2} × {:.2} mm  ·  {} 块板  ·  {}" $(, $($arg)*)?)
         } else {
             format!("Panel {:.2} × {:.2} × {:.2} mm  ·  {} boards  ·  {}" $(, $($arg)*)?)
+        }
+    };
+    ("▾ 3D components · {} hidden" $(, $($arg:tt)*)?) => {
+        if $crate::i18n::active() == $crate::i18n::Lang::Zh {
+            format!("▾ 3D 元件 · {} 类隐藏" $(, $($arg)*)?)
+        } else {
+            format!("▾ 3D components · {} hidden" $(, $($arg)*)?)
         }
     };
     ($fmt:literal $(, $($arg:tt)*)?) => { format!($fmt $(, $($arg)*)?) };
@@ -632,6 +678,13 @@ zh_table! {
     "⏳ Fetching the components from KiCad…" => "⏳ 正在从 KiCad 导出元件…",
     "top side" => "正面",
     "bottom side" => "背面",
+    "3D components" => "3D 元件",
+    "All" => "全部",
+    "Hide all" => "全隐",
+    "Show all 3D component types" => "显示所有类型的 3D 元件",
+    "Hide all 3D component types" => "隐藏所有类型的 3D 元件",
+    "Show the 3D component visibility bar" => "展开 3D 元件显示控件",
+    "Hide the 3D component visibility bar" => "收起 3D 元件显示控件（避免遮挡预览）",
 }
 
 #[cfg(test)]
@@ -655,4 +708,31 @@ mod tests {
         assert_eq!(LangPref::English.resolve(), Lang::En);
         assert_eq!(LangPref::Chinese.resolve(), Lang::Zh);
     }
+
+    #[test]
+    fn prefs_accept_legacy_language_only() {
+        let f = parse_prefs("\"Chinese\"");
+        assert_eq!(f.language, LangPref::Chinese);
+        assert!(!f.comp_bar_collapsed);
+        assert_eq!(parse_prefs("not json").language, LangPref::System);
+    }
+
+    #[test]
+    fn prefs_round_trip_with_collapsed_bar() {
+        let json = serde_json::to_string(&PrefsFile { language: LangPref::English, comp_bar_collapsed: true }).unwrap();
+        let f = parse_prefs(&json);
+        assert_eq!(f.language, LangPref::English);
+        assert!(f.comp_bar_collapsed);
+        assert_eq!(serde_json::to_string(&f).unwrap(), json);
+    }
+
+    #[test]
+    fn collapsed_chip_label_is_localized() {
+        set_active(Lang::En);
+        assert_eq!(crate::fmt_tr!("▾ 3D components · {} hidden", 2), "▾ 3D components · 2 hidden");
+        set_active(Lang::Zh);
+        assert_eq!(crate::fmt_tr!("▾ 3D components · {} hidden", 2), "▾ 3D 元件 · 2 类隐藏");
+        set_active(Lang::En);
+    }
+
 }

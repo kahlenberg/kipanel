@@ -87,6 +87,8 @@ struct App {
     lang_pref: LangPref,
     /// show the preferences window (opened by the gear button in the top-right)
     show_prefs: bool,
+    /// collapse the 3D component visibility bar to a small chip (global preference)
+    comp_bar_collapsed: bool,
 }
 
 /// the board model with components for the 3D view (exported by kicad-cli in the background)
@@ -483,6 +485,7 @@ impl App {
             fix_log: None,
             lang_pref: i18n::load_pref(),
             show_prefs: false,
+            comp_bar_collapsed: i18n::load_comp_bar_collapsed(),
         };
         i18n::set_active(app.lang_pref.resolve());
         app.reload();
@@ -1261,48 +1264,84 @@ impl App {
                 (_, Some(e)) => (fmt_tr!("Components not shown (graphics driver): {}", elide_middle(&e, 90)), WARN_TEXT),
                 _ => (String::new(), DIM),
             };
-            painter.text(area.right_center() + Vec2::new(12.0, 0.0), egui::Align2::LEFT_CENTER, text, egui::FontId::proportional(13.5), col);
+            // keep this below the 2D|3D switch: the top-right corner belongs to the visibility bar
+            painter.text(area.left_bottom() + Vec2::new(0.0, 8.0), egui::Align2::LEFT_TOP, text, egui::FontId::proportional(13.5), col);
 
-            // 3D model visibility toggles, matching KiCad's 3D viewer menu:
-            // 通孔 / 贴片 / 虚拟 / POS 文件外 / DNP
+            // 3D model visibility toggles, matching KiCad's 3D viewer menu.
+            // Vertical stack in the top-right corner, collapsible so it does not cover the panel.
             let counts = self.gl3d.counts();
             let visible = self.gl3d.visible_mask();
-            let bar = Rect::from_min_size(rect.min + Vec2::new(10.0, 46.0), egui::vec2(598.0, 28.0));
-            painter.rect_filled(bar, 6.0, Color32::from_rgb(27, 30, 36));
-            painter.text(
-                Pos2::new(bar.min.x + 8.0, bar.center().y),
-                egui::Align2::LEFT_CENTER,
-                "3D 元件",
-                egui::FontId::proportional(12.5),
-                MUTED,
-            );
-            let mut x = bar.min.x + 62.0;
-            for (k, kind) in board::CompKind::ALL.iter().enumerate() {
-                let on = visible & kind.bit() != 0;
-                let label = format!("{} {} {}", if on { "●" } else { "○" }, kind.label(), counts[k]);
-                let w = 80.0;
-                let r = Rect::from_min_size(Pos2::new(x, bar.min.y + 3.0), egui::vec2(w, 22.0));
-                let b = egui::Button::new(egui::RichText::new(label).size(12.0).color(if on { OK_TEXT } else { ERR_TEXT }))
-                    .min_size(egui::vec2(w, 22.0))
-                    .fill(if on { Color32::from_rgb(40, 76, 58) } else { Color32::from_rgb(64, 42, 46) });
-                if ui.put(r, b).on_hover_text(kind.tip()).clicked() {
-                    self.gl3d.toggle(*kind);
+            let (right, top) = (rect.max.x - 10.0, rect.min.y + 10.0);
+            const CHIP_W: f32 = 186.0;
+            const PANEL_W: f32 = 164.0;
+            const ROW_H: f32 = 24.0;
+            const GAP: f32 = 4.0;
+            let hidden = board::CompKind::ALL.iter().filter(|k| visible & k.bit() == 0).count();
+            if self.comp_bar_collapsed {
+                // collapsed: one small chip; it still reports how many categories are hidden
+                let chip = Rect::from_min_size(Pos2::new(right - CHIP_W, top), egui::vec2(CHIP_W, 28.0));
+                painter.rect_filled(chip, 6.0, Color32::from_rgb(27, 30, 36));
+                let label = if hidden == 0 {
+                    format!("▾ {}", tr("3D components"))
+                } else {
+                    fmt_tr!("▾ 3D components · {} hidden", hidden)
+                };
+                let r = Rect::from_min_size(chip.min + Vec2::new(3.0, 3.0), egui::vec2(180.0, 22.0));
+                let b = egui::Button::new(egui::RichText::new(label).size(12.0).color(if hidden == 0 { MUTED } else { WARN_TEXT }))
+                    .min_size(egui::vec2(180.0, 22.0))
+                    .fill(Color32::from_rgb(40, 44, 52));
+                if ui.put(r, b).on_hover_text(tr("Show the 3D component visibility bar")).clicked() {
+                    self.comp_bar_collapsed = false;
+                    i18n::save_comp_bar_collapsed(false);
                 }
-                x += w + 5.0;
-            }
-            for (label, tip, show) in [
-                ("全部", "显示所有类型的 3D 元件", true),
-                ("全隐", "隐藏所有类型的 3D 元件", false),
-            ] {
-                let w = 48.0;
-                let r = Rect::from_min_size(Pos2::new(x, bar.min.y + 3.0), egui::vec2(w, 22.0));
-                if ui.put(r, egui::Button::new(egui::RichText::new(label).size(12.0)).min_size(egui::vec2(w, 22.0)))
-                    .on_hover_text(tip)
+            } else {
+                let h = 32.0 + board::CompKind::ALL.len() as f32 * (ROW_H + GAP) + ROW_H + GAP;
+                // never slide over the 2D|3D switch when the preview is narrow
+                let px = (right - PANEL_W).max(rect.min.x + 112.0);
+                let panel = Rect::from_min_size(Pos2::new(px, top), egui::vec2(PANEL_W, h));
+                painter.rect_filled(panel, 6.0, Color32::from_rgb(27, 30, 36));
+                painter.text(
+                    Pos2::new(panel.min.x + 8.0, top + 16.0),
+                    egui::Align2::LEFT_CENTER,
+                    tr("3D components"),
+                    egui::FontId::proportional(12.5),
+                    MUTED,
+                );
+                // collapse the whole stack with one click
+                let cr = Rect::from_min_size(Pos2::new(panel.max.x - 28.0, top + 4.0), egui::vec2(24.0, 22.0));
+                if ui.put(cr, egui::Button::new(egui::RichText::new("▴").size(13.0)).min_size(egui::vec2(24.0, 22.0)))
+                    .on_hover_text(tr("Hide the 3D component visibility bar"))
                     .clicked()
                 {
-                    if show { self.gl3d.show_all() } else { self.gl3d.hide_all() }
+                    self.comp_bar_collapsed = true;
+                    i18n::save_comp_bar_collapsed(true);
                 }
-                x += w + 5.0;
+                let mut y = top + 32.0;
+                for (k, kind) in board::CompKind::ALL.iter().enumerate() {
+                    let on = visible & kind.bit() != 0;
+                    let label = format!("{} {} {}", if on { "●" } else { "○" }, kind.label(), counts[k]);
+                    let r = Rect::from_min_size(Pos2::new(panel.min.x + GAP, y), egui::vec2(PANEL_W - 2.0 * GAP, ROW_H));
+                    let b = egui::Button::new(egui::RichText::new(label).size(12.0).color(if on { OK_TEXT } else { ERR_TEXT }))
+                        .min_size(egui::vec2(PANEL_W - 2.0 * GAP, ROW_H))
+                        .fill(if on { Color32::from_rgb(40, 76, 58) } else { Color32::from_rgb(64, 42, 46) });
+                    if ui.put(r, b).on_hover_text(kind.tip()).clicked() {
+                        self.gl3d.toggle(*kind);
+                    }
+                    y += ROW_H + GAP;
+                }
+                let w = (PANEL_W - 2.0 * GAP - GAP) / 2.0;
+                for (i, (label, tip, show)) in [
+                    (tr("All"), tr("Show all 3D component types"), true),
+                    (tr("Hide all"), tr("Hide all 3D component types"), false),
+                ].into_iter().enumerate() {
+                    let r = Rect::from_min_size(Pos2::new(panel.min.x + GAP + i as f32 * (w + GAP), y), egui::vec2(w, ROW_H));
+                    if ui.put(r, egui::Button::new(egui::RichText::new(label).size(12.0)).min_size(egui::vec2(w, ROW_H)))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        if show { self.gl3d.show_all() } else { self.gl3d.hide_all() }
+                    }
+                }
             }
         }
     }
