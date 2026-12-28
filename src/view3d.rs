@@ -241,13 +241,13 @@ pub fn draw(painter: &egui::Painter, rect: Rect, s: &Scene, gl: Option<egui::Pai
     painter.text(
         rect.center_bottom() + Vec2::new(0.0, -30.0),
         egui::Align2::CENTER_CENTER,
-        format!(
+        crate::fmt_tr!(
             "Panel {:.2} × {:.2} × {:.2} mm  ·  {} boards  ·  {}",
             pw,
             ph,
             s.thickness,
             s.panel.boards.len(),
-            if top { "top side" } else { "bottom side" }
+            if top { crate::i18n::tr("top side") } else { crate::i18n::tr("bottom side") }
         ),
         egui::FontId::proportional(15.0),
         DIM,

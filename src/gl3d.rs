@@ -638,7 +638,6 @@ impl Inner {
 }
 
 /// handle kept by the GUI; the OpenGL objects live behind it and are touched only while painting
-#[derive(Default)]
 pub struct Renderer {
     inner: Arc<Mutex<Inner>>,
     /// what the uploaded panel body was built from
@@ -651,6 +650,20 @@ pub struct Renderer {
     visible: u32,
     /// number of 3D component nodes per category
     counts: [usize; 5],
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner::default())),
+            slab_key: String::new(),
+            z_range: (f32::MAX, f32::MIN),
+            face: [180, 180, 180],
+            has_model: false,
+            visible: CompKind::ALL_BITS,
+            counts: [0; 5],
+        }
+    }
 }
 
 impl Renderer {

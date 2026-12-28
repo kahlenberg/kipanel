@@ -15,10 +15,10 @@ impl Framing {
     pub const ALL: [Framing; 4] = [Framing::None, Framing::RailsTB, Framing::RailsLR, Framing::Frame];
     pub fn label(self) -> &'static str {
         match self {
-            Framing::None => "None",
-            Framing::RailsTB => "Rails top / bottom",
-            Framing::RailsLR => "Rails left / right",
-            Framing::Frame => "Full frame",
+            Framing::None => crate::i18n::tr("None"),
+            Framing::RailsTB => crate::i18n::tr("Rails top / bottom"),
+            Framing::RailsLR => crate::i18n::tr("Rails left / right"),
+            Framing::Frame => crate::i18n::tr("Full frame"),
         }
     }
     pub fn has_tb(self) -> bool {
@@ -166,10 +166,10 @@ impl Alternation {
     pub const ALL: [Alternation; 4] = [Alternation::None, Alternation::Cols, Alternation::Rows, Alternation::RowsCols];
     pub fn label(self) -> &'static str {
         match self {
-            Alternation::None => "None",
-            Alternation::Cols => "Every 2nd column",
-            Alternation::Rows => "Every 2nd row",
-            Alternation::RowsCols => "Checkerboard",
+            Alternation::None => crate::i18n::tr("None"),
+            Alternation::Cols => crate::i18n::tr("Every 2nd column"),
+            Alternation::Rows => crate::i18n::tr("Every 2nd row"),
+            Alternation::RowsCols => crate::i18n::tr("Checkerboard"),
         }
     }
     fn flipped(self, row: u32, col: u32) -> bool {
@@ -214,10 +214,10 @@ impl TextRail {
     pub const ALL: [TextRail; 4] = [TextRail::Top, TextRail::Bottom, TextRail::Left, TextRail::Right];
     pub fn label(self) -> &'static str {
         match self {
-            TextRail::Top => "Top rail",
-            TextRail::Bottom => "Bottom rail",
-            TextRail::Left => "Left rail",
-            TextRail::Right => "Right rail",
+            TextRail::Top => crate::i18n::tr("Top rail"),
+            TextRail::Bottom => crate::i18n::tr("Bottom rail"),
+            TextRail::Left => crate::i18n::tr("Left rail"),
+            TextRail::Right => crate::i18n::tr("Right rail"),
         }
     }
 }
@@ -330,10 +330,10 @@ impl Preset {
     pub const ALL: [Preset; 4] = [Preset::MousebitesRails, Preset::VCutRails, Preset::VCutBare, Preset::MousebitesBare];
     pub fn label(self) -> &'static str {
         match self {
-            Preset::MousebitesRails => "Mousebites + rails (for assembly)",
-            Preset::VCutRails => "V-cut + rails (for assembly)",
-            Preset::VCutBare => "V-cut, no rails (bare boards)",
-            Preset::MousebitesBare => "Mousebites, no rails (bare boards)",
+            Preset::MousebitesRails => crate::i18n::tr("Mousebites + rails (for assembly)"),
+            Preset::VCutRails => crate::i18n::tr("V-cut + rails (for assembly)"),
+            Preset::VCutBare => crate::i18n::tr("V-cut, no rails (bare boards)"),
+            Preset::MousebitesBare => crate::i18n::tr("Mousebites, no rails (bare boards)"),
         }
     }
     /// apply to a config; keeps grid size, rotation and file settings
@@ -381,9 +381,9 @@ impl Corners {
     pub const ALL: [Corners; 3] = [Corners::None, Corners::Three, Corners::Four];
     pub fn label(self) -> &'static str {
         match self {
-            Corners::None => "None",
-            Corners::Three => "3 (asymmetric)",
-            Corners::Four => "4 (all corners)",
+            Corners::None => crate::i18n::tr("None"),
+            Corners::Three => crate::i18n::tr("3 (asymmetric)"),
+            Corners::Four => crate::i18n::tr("4 (all corners)"),
         }
     }
     fn count(self) -> usize {
@@ -419,9 +419,9 @@ impl Separation {
     pub const ALL: [Separation; 3] = [Separation::VCut, Separation::Mousebites, Separation::Tabs];
     pub fn label(self) -> &'static str {
         match self {
-            Separation::VCut => "V-cut (scored lines)",
-            Separation::Mousebites => "Tabs + mousebites",
-            Separation::Tabs => "Tabs only (break / cut)",
+            Separation::VCut => crate::i18n::tr("V-cut (scored lines)"),
+            Separation::Mousebites => crate::i18n::tr("Tabs + mousebites"),
+            Separation::Tabs => crate::i18n::tr("Tabs only (break / cut)"),
         }
     }
 }

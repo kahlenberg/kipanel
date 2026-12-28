@@ -32,21 +32,21 @@ impl CompKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            CompKind::ThroughHole => "通孔",
-            CompKind::Smd => "贴片",
-            CompKind::Virtual => "虚拟",
-            CompKind::OutsidePos => "POS外",
-            CompKind::Dnp => "DNP",
+            CompKind::ThroughHole => crate::i18n::tr("Through-hole"),
+            CompKind::Smd => crate::i18n::tr("SMD"),
+            CompKind::Virtual => crate::i18n::tr("Virtual"),
+            CompKind::OutsidePos => crate::i18n::tr("Outside POS"),
+            CompKind::Dnp => crate::i18n::tr("DNP"),
         }
     }
 
     pub fn tip(self) -> &'static str {
         match self {
-            CompKind::ThroughHole => "通孔模型：点击显示 / 隐藏通孔（THT）封装的 3D 元件",
-            CompKind::Smd => "贴片模型：点击显示 / 隐藏贴片（SMD）封装的 3D 元件",
-            CompKind::Virtual => "虚拟 / 虚设模型：点击显示 / 隐藏虚拟（virtual / board_only）封装的 3D 元件",
-            CompKind::OutsidePos => "POS 文件外的模型：点击显示 / 隐藏排除出 POS 文件的封装 3D 元件",
-            CompKind::Dnp => "标记为 DNP 的模型：点击显示 / 隐藏标记为 DNP 的封装 3D 元件",
+            CompKind::ThroughHole => crate::i18n::tr("Through-hole models: show / hide 3D models of THT footprints"),
+            CompKind::Smd => crate::i18n::tr("SMD models: show / hide 3D models of surface-mount footprints"),
+            CompKind::Virtual => crate::i18n::tr("Virtual models: show / hide 3D models of virtual / board-only footprints"),
+            CompKind::OutsidePos => crate::i18n::tr("Outside POS: show / hide 3D models of footprints excluded from position files"),
+            CompKind::Dnp => crate::i18n::tr("DNP models: show / hide 3D models of footprints marked Do Not Populate"),
         }
     }
 }
