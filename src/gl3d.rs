@@ -3,11 +3,13 @@
 //! (rails, tabs, backbones). The camera is the same orthographic one as in `view3d`, so everything
 //! that module draws with the 2D painter (holes, text, V-cut lines, marks) lines up on top.
 
+use crate::board::CompKind;
 use crate::export::OutlineGeo;
 use crate::panel::Panel;
 use crate::view3d::Camera;
 use eframe::egui::{self, Pos2, Rect};
 use eframe::glow::{self, HasContext};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 type Pt = (f64, f64);
@@ -22,15 +24,44 @@ pub struct Vertex {
 }
 
 #[derive(Default)]
-pub struct MeshData {
+pub struct MeshPart {
     pub verts: Vec<Vertex>,
     pub opaque: Vec<u32>,
     /// triangles of see-through materials (solder mask), drawn last
     pub blend: Vec<u32>,
+}
+
+impl MeshPart {
+    fn push(&mut self, verts: impl Iterator<Item = Vertex>, idx: impl Iterator<Item = u32>, blend: bool) {
+        let base = self.verts.len() as u32;
+        self.verts.extend(verts);
+        let dst = if blend { &mut self.blend } else { &mut self.opaque };
+        dst.extend(idx.map(|i| base + i));
+    }
+}
+
+#[derive(Default)]
+pub struct MeshData {
+    /// board layers (substrate, copper, silkscreen, solder mask) — always visible
+    pub board: MeshPart,
+    /// component 3D models, indexed by the footprint's category bitmask (0..32)
+    pub parts: [MeshPart; 32],
     /// highest / lowest point (mm)
     pub z_range: (f32, f32),
     /// solder mask colour, if the model has one
     pub mask: Option<[u8; 3]>,
+    /// number of component model nodes found per category
+    pub counts: [usize; 5],
+}
+
+impl MeshData {
+    fn part_mut(&mut self, mask: u32) -> &mut MeshPart {
+        if mask == 0 {
+            &mut self.board
+        } else {
+            &mut self.parts[(mask as usize) & 31]
+        }
+    }
 }
 
 // ------------------------------------------------------------------ GLB reader
@@ -145,8 +176,15 @@ impl Glb<'_> {
 }
 
 /// Read a binary glTF file as written by KiCad (triangles, one colour per material, no textures)
-/// into one mesh in board coordinates (mm).
+/// into one mesh in board coordinates (mm), without component classification.
+#[cfg(test)]
 pub fn load_glb(bytes: &[u8]) -> Result<MeshData, String> {
+    load_glb_with_masks(bytes, &HashMap::new())
+}
+
+/// Same as `load_glb`, but splits component models by their category bitmask using the footprint
+/// references stored in `masks`. Board layers stay in `board` and are never hidden.
+pub fn load_glb_with_masks(bytes: &[u8], masks: &HashMap<String, u32>) -> Result<MeshData, String> {
     let u32_at = |o: usize| bytes.get(o..o + 4).map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]) as usize);
     if bytes.get(0..4) != Some(b"glTF") {
         return Err("3D model: not a GLB file".into());
@@ -172,18 +210,31 @@ pub fn load_glb(bytes: &[u8]) -> Result<MeshData, String> {
         .find(|c| !grey(c))
         .unwrap_or(vec![0.7, 0.61, 0.0, 1.0]);
     let scene = g.json["scene"].as_u64().unwrap_or(0) as usize;
-    let mut stack: Vec<(u64, M4)> =
-        g.json["scenes"][scene]["nodes"].as_array().into_iter().flatten().filter_map(|n| n.as_u64()).map(|n| (n, IDENT)).collect();
+    let mut stack: Vec<(u64, M4, u32)> =
+        g.json["scenes"][scene]["nodes"].as_array().into_iter().flatten().filter_map(|n| n.as_u64()).map(|n| (n, IDENT, 0u32)).collect();
     let mut visited = 0usize;
-    while let Some((ni, parent)) = stack.pop() {
+    while let Some((ni, parent, inherited)) = stack.pop() {
         visited += 1;
         if visited > 2_000_000 {
             return Err("3D model: node tree too large".into());
         }
         let Some(node) = g.json["nodes"].get(ni as usize) else { continue };
         let m = mul(&parent, &node_matrix(node));
+        let name = node["name"].as_str().unwrap_or("");
+        let mask = if let Some(&bits) = masks.get(name) {
+            for (k, kind) in CompKind::ALL.iter().enumerate() {
+                if bits & kind.bit() != 0 {
+                    out.counts[k] += 1;
+                }
+            }
+            inherited | bits & CompKind::ALL_BITS
+        } else if name.starts_with("=>[") && inherited == 0 {
+            0 // top-level board layers (substrate, copper, silkscreen, solder mask)
+        } else {
+            inherited
+        };
         for c in node["children"].as_array().into_iter().flatten().filter_map(|c| c.as_u64()) {
-            stack.push((c, m));
+            stack.push((c, m, mask));
         }
         let Some(mesh) = node["mesh"].as_u64().and_then(|i| g.json["meshes"].get(i as usize)) else { continue };
         for prim in mesh["primitives"].as_array().into_iter().flatten() {
@@ -234,7 +285,7 @@ pub fn load_glb(bytes: &[u8]) -> Result<MeshData, String> {
             if blend && out.mask.is_none() {
                 out.mask = Some([col[0], col[1], col[2]]);
             }
-            let base = out.verts.len() as u32;
+            let mut verts = Vec::with_capacity(pos.len());
             for (p, n) in pos.iter().zip(&nrm) {
                 let (p, n) = ([p[0] as f64, p[1] as f64, p[2] as f64], [n[0] as f64, n[1] as f64, n[2] as f64]);
                 let w: Vec<f64> = (0..3).map(|r| (m[r][0] * p[0] + m[r][1] * p[1] + m[r][2] * p[2] + m[r][3]) * 1000.0).collect();
@@ -243,17 +294,16 @@ pub fn load_glb(bytes: &[u8]) -> Result<MeshData, String> {
                 // glTF: metres, y up, z towards the viewer  ->  board: mm, y = z, height = y
                 let z = w[1] as f32;
                 out.z_range = (out.z_range.0.min(z), out.z_range.1.max(z));
-                out.verts.push(Vertex {
+                verts.push(Vertex {
                     pos: [w[0] as f32, w[2] as f32, z],
                     nrm: [(d[0] / len) as f32, (d[2] / len) as f32, (d[1] / len) as f32],
                     col,
                 });
             }
-            let dst = if blend { &mut out.blend } else { &mut out.opaque };
-            dst.extend(idx.chunks_exact(3).flatten().map(|i| base + i));
+            out.part_mut(mask).push(verts.into_iter(), idx.chunks_exact(3).flatten().copied(), blend);
         }
     }
-    if out.verts.is_empty() {
+    if out.board.verts.is_empty() && out.parts.iter().all(|p| p.verts.is_empty()) {
         return Err("3D model: the file contains no geometry".into());
     }
     Ok(out)
@@ -267,9 +317,9 @@ pub fn slab(geo: &OutlineGeo, thickness: f64, face: [u8; 3]) -> MeshData {
     let mut m = MeshData { z_range: (-half, half), ..Default::default() };
     let face = [face[0], face[1], face[2], 255];
     for (z, nz) in [(half, 1.0), (-half, -1.0)] {
-        let base = m.verts.len() as u32;
-        m.verts.extend(geo.verts.iter().map(|v| Vertex { pos: [v.0 as f32, v.1 as f32, z], nrm: [0.0, 0.0, nz], col: face }));
-        m.opaque.extend(geo.tris.iter().flatten().map(|i| base + i));
+        let base = m.board.verts.len() as u32;
+        m.board.verts.extend(geo.verts.iter().map(|v| Vertex { pos: [v.0 as f32, v.1 as f32, z], nrm: [0.0, 0.0, nz], col: face }));
+        m.board.opaque.extend(geo.tris.iter().flatten().map(|i| base + i));
     }
     let wall = [168, 160, 104, 255]; // bare FR4 edge
     for &(a, b) in &geo.walls {
@@ -279,11 +329,11 @@ pub fn slab(geo: &OutlineGeo, thickness: f64, face: [u8; 3]) -> MeshData {
             continue;
         }
         let nrm = [dy / len, -dx / len, 0.0];
-        let base = m.verts.len() as u32;
+        let base = m.board.verts.len() as u32;
         for (q, z) in [(a, half), (b, half), (b, -half), (a, -half)] {
-            m.verts.push(Vertex { pos: [q.0 as f32, q.1 as f32, z], nrm, col: wall });
+            m.board.verts.push(Vertex { pos: [q.0 as f32, q.1 as f32, z], nrm, col: wall });
         }
-        m.opaque.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
+        m.board.opaque.extend([base, base + 1, base + 2, base, base + 2, base + 3]);
     }
     m
 }
@@ -361,12 +411,17 @@ fn draw_matrices(v: &View, panel: (f64, f64), depth: f32, pl: &Place) -> Draw {
 
 // ------------------------------------------------------------------ OpenGL
 
-struct GpuMesh {
+struct GpuPart {
     vao: glow::VertexArray,
     vbo: glow::Buffer,
     ebo: glow::Buffer,
     opaque: i32,
     blend: i32,
+}
+
+struct GpuMesh {
+    /// index 0 = board layers, 1..4 = component categories
+    parts: Vec<Option<GpuPart>>,
 }
 
 struct Gpu {
@@ -443,7 +498,10 @@ unsafe fn bytes<T>(v: &[T]) -> &[u8] {
     std::slice::from_raw_parts(v.as_ptr() as *const u8, std::mem::size_of_val(v))
 }
 
-unsafe fn upload(gl: &glow::Context, m: &MeshData) -> Result<GpuMesh, String> {
+unsafe fn upload_part(gl: &glow::Context, m: &MeshPart) -> Result<Option<GpuPart>, String> {
+    if m.verts.is_empty() {
+        return Ok(None);
+    }
     let vao = gl.create_vertex_array()?;
     let vbo = gl.create_buffer()?;
     let ebo = gl.create_buffer()?;
@@ -462,13 +520,24 @@ unsafe fn upload(gl: &glow::Context, m: &MeshData) -> Result<GpuMesh, String> {
     gl.bind_buffer(glow::ELEMENT_ARRAY_BUFFER, Some(ebo));
     gl.buffer_data_u8_slice(glow::ELEMENT_ARRAY_BUFFER, bytes(&idx), glow::STATIC_DRAW);
     gl.bind_vertex_array(None);
-    Ok(GpuMesh { vao, vbo, ebo, opaque: m.opaque.len() as i32, blend: m.blend.len() as i32 })
+    Ok(Some(GpuPart { vao, vbo, ebo, opaque: m.opaque.len() as i32, blend: m.blend.len() as i32 }))
+}
+
+unsafe fn upload(gl: &glow::Context, m: &MeshData) -> Result<GpuMesh, String> {
+    let mut parts = Vec::with_capacity(33);
+    parts.push(upload_part(gl, &m.board)?);
+    for p in &m.parts {
+        parts.push(upload_part(gl, p)?);
+    }
+    Ok(GpuMesh { parts })
 }
 
 unsafe fn free(gl: &glow::Context, m: GpuMesh) {
-    gl.delete_vertex_array(m.vao);
-    gl.delete_buffer(m.vbo);
-    gl.delete_buffer(m.ebo);
+    for p in m.parts.into_iter().flatten() {
+        gl.delete_vertex_array(p.vao);
+        gl.delete_buffer(p.vbo);
+        gl.delete_buffer(p.ebo);
+    }
 }
 
 impl Inner {
@@ -497,7 +566,7 @@ impl Inner {
         Ok(())
     }
 
-    unsafe fn paint(&mut self, gl: &glow::Context, slab: &Draw, boards: &[Draw]) {
+    unsafe fn paint(&mut self, gl: &glow::Context, slab: &Draw, boards: &[Draw], visible: u32) {
         if self.error.is_some() {
             return;
         }
@@ -519,23 +588,45 @@ impl Inner {
             gl.uniform_matrix_3_f32_slice(gpu.u_rot.as_ref(), false, &d.rot);
         };
         if let Some(m) = &self.slab {
-            gl.bind_vertex_array(Some(m.vao));
-            set(slab);
-            gl.draw_elements(glow::TRIANGLES, m.opaque, glow::UNSIGNED_INT, 0);
+            if let Some(p) = &m.parts[0] {
+                gl.bind_vertex_array(Some(p.vao));
+                set(slab);
+                gl.draw_elements(glow::TRIANGLES, p.opaque, glow::UNSIGNED_INT, 0);
+            }
         }
         if let Some(m) = &self.model {
-            gl.bind_vertex_array(Some(m.vao));
-            for d in boards {
-                set(d);
-                gl.draw_elements(glow::TRIANGLES, m.opaque, glow::UNSIGNED_INT, 0);
+            // index 0 = always-visible board layers; index k > 0 = mask k (all bits must be enabled)
+            let parts: Vec<&GpuPart> = m
+                .parts
+                .iter()
+                .enumerate()
+                .filter_map(|(i, p)| if i == 0 || (i as u32 & !visible) == 0 { p.as_ref() } else { None })
+                .collect();
+            // all opaque geometry first
+            for p in &parts {
+                if p.opaque == 0 {
+                    continue;
+                }
+                gl.bind_vertex_array(Some(p.vao));
+                for d in boards {
+                    set(d);
+                    gl.draw_elements(glow::TRIANGLES, p.opaque, glow::UNSIGNED_INT, 0);
+                }
             }
-            if m.blend > 0 {
+            // see-through materials (solder mask) behind opaque geometry
+            if parts.iter().any(|p| p.blend > 0) {
                 gl.enable(glow::BLEND);
                 gl.blend_func_separate(glow::SRC_ALPHA, glow::ONE_MINUS_SRC_ALPHA, glow::ZERO, glow::ONE);
                 gl.depth_mask(false);
-                for d in boards {
-                    set(d);
-                    gl.draw_elements(glow::TRIANGLES, m.blend, glow::UNSIGNED_INT, m.opaque * 4);
+                for p in &parts {
+                    if p.blend == 0 {
+                        continue;
+                    }
+                    gl.bind_vertex_array(Some(p.vao));
+                    for d in boards {
+                        set(d);
+                        gl.draw_elements(glow::TRIANGLES, p.blend, glow::UNSIGNED_INT, p.opaque * 4);
+                    }
                 }
                 gl.depth_mask(true);
             }
@@ -547,7 +638,6 @@ impl Inner {
 }
 
 /// handle kept by the GUI; the OpenGL objects live behind it and are touched only while painting
-#[derive(Default)]
 pub struct Renderer {
     inner: Arc<Mutex<Inner>>,
     /// what the uploaded panel body was built from
@@ -556,6 +646,24 @@ pub struct Renderer {
     z_range: (f32, f32),
     face: [u8; 3],
     has_model: bool,
+    /// enabled category bits (通孔 / 贴片 / 虚拟 / POS外 / DNP)
+    visible: u32,
+    /// number of 3D component nodes per category
+    counts: [usize; 5],
+}
+
+impl Default for Renderer {
+    fn default() -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(Inner::default())),
+            slab_key: String::new(),
+            z_range: (f32::MAX, f32::MIN),
+            face: [180, 180, 180],
+            has_model: false,
+            visible: CompKind::ALL_BITS,
+            counts: [0; 5],
+        }
+    }
 }
 
 impl Renderer {
@@ -566,6 +674,8 @@ impl Renderer {
     pub fn set_model(&mut self, m: MeshData) {
         self.z_range = m.z_range;
         self.face = face_colour(&m);
+        self.counts = m.counts;
+        self.visible = CompKind::ALL_BITS;
         self.has_model = true;
         self.slab_key.clear();
         self.lock().new_model = Some(Arc::new(m));
@@ -573,6 +683,7 @@ impl Renderer {
 
     pub fn clear_model(&mut self) {
         self.has_model = false;
+        self.counts = [0; 5];
         let mut g = self.lock();
         g.new_model = None;
         g.drop_model = true;
@@ -580,6 +691,26 @@ impl Renderer {
 
     pub fn has_model(&self) -> bool {
         self.has_model
+    }
+
+    pub fn visible_mask(&self) -> u32 {
+        self.visible
+    }
+
+    pub fn counts(&self) -> [usize; 5] {
+        self.counts
+    }
+
+    pub fn toggle(&mut self, kind: CompKind) {
+        self.visible ^= kind.bit();
+    }
+
+    pub fn show_all(&mut self) {
+        self.visible = CompKind::ALL_BITS;
+    }
+
+    pub fn hide_all(&mut self) {
+        self.visible = 0;
     }
 
     /// set when OpenGL refused the shaders or buffers; the caller falls back to the plain view
@@ -606,11 +737,12 @@ impl Renderer {
             })
             .collect();
         let inner = self.inner.clone();
+        let visible = self.visible; // u32, Copy
         egui::PaintCallback {
             rect: v.rect,
             callback: Arc::new(eframe::egui_glow::CallbackFn::new(move |_info, painter| {
                 let mut g = inner.lock().unwrap_or_else(|e| e.into_inner());
-                unsafe { g.paint(painter.gl(), &slab_draw, &boards) };
+                unsafe { g.paint(painter.gl(), &slab_draw, &boards, visible) };
             })),
         }
     }
@@ -622,6 +754,10 @@ mod tests {
 
     /// smallest useful GLB: one triangle under a node that is moved and turned
     fn tiny_glb(blend: bool) -> Vec<u8> {
+        glb_with_nodes(r#"{"children":[1]},{"mesh":0,"translation":[0.01,0.0016,0.02]}"#, blend)
+    }
+
+    fn glb_with_nodes(nodes: &str, blend: bool) -> Vec<u8> {
         let mut bin: Vec<u8> = Vec::new();
         for p in [[0.0f32, 0.0, 0.0], [0.001, 0.0, 0.0], [0.0, 0.0, 0.002]] {
             for c in p {
@@ -634,7 +770,7 @@ mod tests {
         let mat = if blend { r#"{"pbrMetallicRoughness":{"baseColorFactor":[0,1,0,0.5]},"alphaMode":"BLEND"}"# } else { r#"{"pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1]}}"# };
         let mut json = format!(
             r#"{{"scene":0,"scenes":[{{"nodes":[0]}}],
-            "nodes":[{{"children":[1]}},{{"mesh":0,"translation":[0.01,0.0016,0.02]}}],
+            "nodes":[{nodes}],
             "meshes":[{{"primitives":[{{"attributes":{{"POSITION":0}},"indices":1,"material":0}}]}}],
             "materials":[{mat}],
             "accessors":[{{"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"}},{{"bufferView":1,"componentType":5123,"count":3,"type":"SCALAR"}}],
@@ -660,23 +796,23 @@ mod tests {
     #[test]
     fn glb_to_board_coordinates() {
         let m = load_glb(&tiny_glb(false)).unwrap();
-        assert_eq!((m.verts.len(), m.opaque.len(), m.blend.len()), (3, 3, 0));
+        assert_eq!((m.board.verts.len(), m.board.opaque.len(), m.board.blend.len()), (3, 3, 0));
         // metres -> mm, glTF z -> board y, glTF y -> height
         let close = |a: [f32; 3], b: [f32; 3]| (0..3).all(|i| (a[i] - b[i]).abs() < 1e-3);
-        assert!(close(m.verts[0].pos, [10.0, 20.0, 1.6]), "{:?}", m.verts[0].pos);
-        assert!(close(m.verts[1].pos, [11.0, 20.0, 1.6]));
-        assert!(close(m.verts[2].pos, [10.0, 22.0, 1.6]));
+        assert!(close(m.board.verts[0].pos, [10.0, 20.0, 1.6]), "{:?}", m.board.verts[0].pos);
+        assert!(close(m.board.verts[1].pos, [11.0, 20.0, 1.6]));
+        assert!(close(m.board.verts[2].pos, [10.0, 22.0, 1.6]));
         // the triangle lies flat: its normal points up or down
-        assert!(m.verts[0].nrm[2].abs() > 0.99, "{:?}", m.verts[0].nrm);
-        assert_eq!(m.verts[0].col, [255, 0, 0, 255]);
+        assert!(m.board.verts[0].nrm[2].abs() > 0.99, "{:?}", m.board.verts[0].nrm);
+        assert_eq!(m.board.verts[0].col, [255, 0, 0, 255]);
         assert!(m.mask.is_none());
     }
 
     #[test]
     fn glb_see_through_material() {
         let m = load_glb(&tiny_glb(true)).unwrap();
-        assert_eq!((m.opaque.len(), m.blend.len()), (0, 3));
-        assert_eq!(m.verts[0].col, [0, 255, 0, 128]);
+        assert_eq!((m.board.opaque.len(), m.board.blend.len()), (0, 3));
+        assert_eq!(m.board.verts[0].col, [0, 255, 0, 128]);
         assert_eq!(m.mask, Some([0, 255, 0]));
     }
 
@@ -685,6 +821,46 @@ mod tests {
         assert!(load_glb(b"nope").is_err());
         let good = tiny_glb(false);
         assert!(load_glb(&good[..good.len() - 10]).is_err());
+    }
+
+    #[test]
+    fn glb_splits_components_by_kind() {
+        // the tiny GLB's root node has no name; give it the reference "R1" and classify it as SMD + DNP
+        let mut b = tiny_glb(false);
+        let tag = b"\"nodes\":[{\"children\":[1]}";
+        let pos = b.windows(tag.len()).position(|w| w == tag).unwrap();
+        let new_tag = b"\"nodes\":[{\"name\":\"R1\",\"children\":[1]}";
+        b.splice(pos..pos + tag.len(), new_tag.iter().copied());
+        // keep GLB chunk and total lengths in sync with the longer JSON chunk
+        let jlen = u32::from_le_bytes(b[12..16].try_into().unwrap()) as usize;
+        let bin_len = u32::from_le_bytes(b[20 + jlen..24 + jlen].try_into().unwrap()) as usize;
+        let new_jlen = jlen + new_tag.len() - tag.len();
+        b[12..16].copy_from_slice(&(new_jlen as u32).to_le_bytes());
+        b[8..12].copy_from_slice(&((28 + new_jlen + bin_len) as u32).to_le_bytes());
+        let mut masks = HashMap::new();
+        masks.insert("R1".to_string(), CompKind::Smd.bit() | CompKind::Dnp.bit());
+        let m = load_glb_with_masks(&b, &masks).unwrap();
+        assert_eq!(m.board.verts.len(), 0);
+        let mask = (CompKind::Smd.bit() | CompKind::Dnp.bit()) as usize;
+        assert_eq!(m.parts[mask].verts.len(), 3);
+        assert_eq!(m.counts[1], 1); // SMD
+        assert_eq!(m.counts[4], 1); // DNP
+        assert_eq!(m.counts[0], 0); // Through-hole
+    }
+
+    #[test]
+    fn glb_kicad_hierarchy_classifies_child_models() {
+        // KiCad GLB: root -> "R1" -> "=>[0:1:1:3]" (component mesh), plus top-level "=>[0:1:1:11]" (board layer)
+        let b = glb_with_nodes(
+            r#"{"children":[1,3]},{"name":"R1","children":[2]},{"name":"=>[0:1:1:3]","mesh":0},{"name":"=>[0:1:1:11]","mesh":0}"#,
+            false,
+        );
+        let mut masks = HashMap::new();
+        masks.insert("R1".to_string(), CompKind::Smd.bit() | CompKind::Dnp.bit());
+        let m = load_glb_with_masks(&b, &masks).unwrap();
+        assert_eq!(m.board.verts.len(), 3, "board layer mesh stays in board");
+        let mask = (CompKind::Smd.bit() | CompKind::Dnp.bit()) as usize;
+        assert_eq!(m.parts[mask].verts.len(), 3, "component mesh inherits its footprint mask");
     }
 
     #[test]

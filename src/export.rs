@@ -103,7 +103,11 @@ fn transform_abs_in(n: &mut Sexp, xf: &Xform, angled: bool) {
     }
 }
 
-/// footprints: only the footprint position is absolute; child angles are absolute too
+/// footprints: only the footprint position is absolute; child angles are absolute too.
+///
+/// KiCad ≤ 10 stores the position as `(at x y [angle])`.
+/// KiCad 11 stores it as `(transform (translate x y) (rotate angle) (scale sx sy))`.
+/// Both forms are handled; whichever is present gets shifted and rotated.
 fn transform_footprint(fp: &mut Sexp, xf: &Xform) {
     let r = xf.rot();
     let Some(children) = fp.children_mut() else { return };
@@ -112,12 +116,35 @@ fn transform_footprint(fp: &mut Sexp, xf: &Xform) {
     });
     for c in children.iter_mut() {
         match c.name() {
+            // KiCad ≤ 10: (at x y [angle])
             Some("at") => {
                 if let (Some(x), Some(y)) = (c.f64_at(1), c.f64_at(2)) {
                     let (nx, ny) = xf.pt((x, y));
                     c.set(1, Sexp::num(nx));
                     c.set(2, Sexp::num(ny));
                     rotate_at(c, r);
+                }
+            }
+            // KiCad 11: (transform (translate x y) (rotate a) (scale sx sy))
+            Some("transform") => {
+                if let Some(v) = c.children_mut() {
+                    for sub in v.iter_mut() {
+                        match sub.name() {
+                            Some("translate") => {
+                                if let (Some(x), Some(y)) = (sub.f64_at(1), sub.f64_at(2)) {
+                                    let (nx, ny) = xf.pt((x, y));
+                                    sub.set(1, Sexp::num(nx));
+                                    sub.set(2, Sexp::num(ny));
+                                }
+                            }
+                            Some("rotate") => {
+                                if let Some(a) = sub.f64_at(1) {
+                                    sub.set(1, Sexp::num(norm_angle(a + r)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             Some("pad" | "property" | "fp_text" | "fp_text_box") => {
@@ -961,6 +988,61 @@ mod tests {
         }
     }
     #[test]
+    fn kicad11_transform_footprints_are_arrayed() {
+        // KiCad 11 replaced (at x y angle) on footprints with
+        // (transform (translate x y) (rotate angle) (scale sx sy)); both forms must be moved
+        // and rotated per board copy, otherwise every copy's footprints stay on top of each other.
+        let (base, o) = demo();
+        let legacy = r#"(footprint "R_0603" (layer "F.Cu")
+            (at 110 120 0)
+            (property "Reference" "R1" (at 0 0 0))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))"#;
+        let k11 = r#"(footprint "R_0603" (layer "F.Cu")
+            (transform (translate 110 120) (rotate 30) (scale 1 1))
+            (property "Reference" "R2" (at 0 0 0))
+            (pad "1" smd rect (at 0 0) (size 1 1) (layers "F.Cu")))"#;
+        let src = format!("{}{legacy}{k11})", &base[..base.trim_end().len() - 1]);
+        let cfg = PanelConfig { rows: 2, cols: 2, rotation: 90, ..Default::default() };
+        let p = panel::build(&o, &cfg);
+        let sep = panel::separation(&p, &cfg);
+        let f = panel::features(&p, &cfg, &sep.vcuts, "demo");
+        let (text, _) = export(&src, &p, &cfg, &sep, &f).unwrap();
+        let re = crate::sexpr::parse(&text).unwrap();
+
+        let expected: Vec<Pt> = (0..p.boards.len())
+            .map(|i| {
+                let q = p.to_panel(i, (110.0, 120.0));
+                (q.0 + cfg.origin.0, q.1 + cfg.origin.1)
+            })
+            .collect();
+        // the copies must not sit on the original coordinates any more
+        assert_eq!(expected.len(), 4);
+        assert!(expected.iter().any(|q| (q.0 - 110.0).abs() > 1.0 || (q.1 - 120.0).abs() > 1.0), "{expected:?}");
+
+        let fps: Vec<&Sexp> = re.children_named("footprint").filter(|x| x.atom(1) == Some("R_0603")).collect();
+        let mut legacy_at: Vec<Pt> = Vec::new();
+        let mut k11_tr: Vec<Pt> = Vec::new();
+        let mut k11_rot: Vec<f64> = Vec::new();
+        for fp in fps {
+            if let Some(at) = fp.child("at") {
+                legacy_at.push((at.f64_at(1).unwrap(), at.f64_at(2).unwrap()));
+            }
+            if let Some(tr) = fp.child("transform") {
+                let (x, y) = tr.xy("translate").unwrap();
+                k11_tr.push((x, y));
+                k11_rot.push(tr.child("rotate").and_then(|r| r.f64_at(1)).unwrap());
+            }
+        }
+        let same = |a: &[Pt], b: &[Pt]| {
+            a.len() == b.len() && a.iter().zip(b).all(|(u, v)| (u.0 - v.0).abs() < 1e-5 && (u.1 - v.1).abs() < 1e-5)
+        };
+        assert!(same(&legacy_at, &expected), "legacy {legacy_at:?} vs {expected:?}");
+        assert!(same(&k11_tr, &expected), "kicad11 {k11_tr:?} vs {expected:?}");
+        // every copy turned 30° + the panel rotation, mapped into [0, 360)
+        assert_eq!(k11_rot, vec![120.0; 4]);
+    }
+
+    #[test]
     fn tabs_stay_off_rounded_corners() {
         // 20 x 30 mm board with 1.25 mm corner radii in 2 degree steps, like KiCad arcs are read
         let (w, h, r) = (20.0, 30.0, 1.25);
@@ -971,7 +1053,7 @@ mod tests {
                 l.push((c.0 + r * a.cos(), c.1 + r * a.sin()));
             }
         }
-        let o = crate::board::Outline { loops: vec![l], open: vec![], min: (0.0, 0.0), max: (w, h), separate: 0 };
+        let o = crate::board::Outline { loops: vec![l], open: vec![], min: (0.0, 0.0), max: (w, h), separate: 0, circle: None };
         // top / bottom tabs a hair wider than the straight part of the edge: they would only fit
         // if the first arc segments counted as straight, and must therefore not be placed at all
         let cfg = PanelConfig { rows: 2, cols: 2, tab_width: w - 2.0 * r + 0.08, tabs_h: 1, tabs_v: 1, ..Default::default() };

@@ -1,8 +1,132 @@
 //! Extract the Edge.Cuts outline from a .kicad_pcb S-expression and chain it into closed loops.
 
 use crate::sexpr::Sexp;
+use std::collections::HashMap;
 
 pub type Pt = (f64, f64);
+
+/// Model visibility categories, matching KiCad's 3D viewer "Show / Hide 3D Models" menu.
+/// A footprint can belong to several categories at once (e.g. SMD + DNP), so each footprint
+/// has a bitmask; its 3D model is shown only when all of its categories are enabled.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum CompKind {
+    /// 通孔模型 / Through-hole
+    ThroughHole,
+    /// 贴片模型 / SMD
+    Smd,
+    /// 虚拟（虚设）模型 / Virtual
+    Virtual,
+    /// POS 文件外的模型 / excluded from position files
+    OutsidePos,
+    /// 标记为 DNP 的模型 / do not populate
+    Dnp,
+}
+
+impl CompKind {
+    pub const ALL: [CompKind; 5] = [CompKind::ThroughHole, CompKind::Smd, CompKind::Virtual, CompKind::OutsidePos, CompKind::Dnp];
+    pub const ALL_BITS: u32 = 0x1f;
+
+    pub fn bit(self) -> u32 {
+        1 << (self as u32)
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            CompKind::ThroughHole => crate::i18n::tr("Through-hole"),
+            CompKind::Smd => crate::i18n::tr("SMD"),
+            CompKind::Virtual => crate::i18n::tr("Virtual"),
+            CompKind::OutsidePos => crate::i18n::tr("Outside POS"),
+            CompKind::Dnp => crate::i18n::tr("DNP"),
+        }
+    }
+
+    pub fn tip(self) -> &'static str {
+        match self {
+            CompKind::ThroughHole => crate::i18n::tr("Through-hole models: show / hide 3D models of THT footprints"),
+            CompKind::Smd => crate::i18n::tr("SMD models: show / hide 3D models of surface-mount footprints"),
+            CompKind::Virtual => crate::i18n::tr("Virtual models: show / hide 3D models of virtual / board-only footprints"),
+            CompKind::OutsidePos => crate::i18n::tr("Outside POS: show / hide 3D models of footprints excluded from position files"),
+            CompKind::Dnp => crate::i18n::tr("DNP models: show / hide 3D models of footprints marked Do Not Populate"),
+        }
+    }
+}
+
+/// Map footprint reference -> category bitmask, read from the board's `(attr ...)` and pad types.
+/// KiCad names the footprint nodes of its GLB exports by reference, so the 3D view can filter
+/// component models without re-running `kicad-cli`.
+pub fn footprint_masks(root: &Sexp) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    collect_masks(root, &mut map);
+    map
+}
+
+fn collect_masks(node: &Sexp, map: &mut HashMap<String, u32>) {
+    for c in node.children() {
+        match c.name() {
+            Some("footprint") => {
+                let reference = c
+                    .children_named("property")
+                    .find(|p| p.atom(1) == Some("Reference"))
+                    .and_then(|p| p.atom(2))
+                    .or_else(|| c.children_named("fp_text").find(|p| p.atom(1) == Some("reference")).and_then(|p| p.atom(2)))
+                    .map(|s| s.to_string());
+                if let Some(refn) = reference {
+                    let attrs: Vec<&str> = c
+                        .child("attr")
+                        .map(|a| {
+                            a.children()
+                                .iter()
+                                .skip(1)
+                                .filter_map(|x| match x {
+                                    Sexp::Atom(s, false) => Some(s.as_str()),
+                                    _ => None,
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let mut mask = 0u32;
+                    if attrs.iter().any(|&a| a == "virtual" || a == "board_only") {
+                        mask |= CompKind::Virtual.bit();
+                    }
+                    if attrs.iter().any(|&a| a == "through_hole") {
+                        mask |= CompKind::ThroughHole.bit();
+                    }
+                    if attrs.iter().any(|&a| a == "smd") {
+                        mask |= CompKind::Smd.bit();
+                    }
+                    if attrs.iter().any(|&a| a == "exclude_from_pos_files") {
+                        mask |= CompKind::OutsidePos.bit();
+                    }
+                    if attrs.iter().any(|&a| a == "dnp") {
+                        mask |= CompKind::Dnp.bit();
+                    }
+                    if mask & (CompKind::ThroughHole.bit() | CompKind::Smd.bit() | CompKind::Virtual.bit()) == 0 {
+                        // Infer the package type from pads when neither attr nor virtual was set.
+                        let mut tht = false;
+                        let mut smd = false;
+                        for pad in c.children_named("pad") {
+                            if let Some(t) = pad.atom(2) {
+                                if t == "thru_hole" || t == "np_thru" {
+                                    tht = true;
+                                } else if t == "smd" || t == "connect" {
+                                    smd = true;
+                                }
+                            }
+                        }
+                        if tht {
+                            mask |= CompKind::ThroughHole.bit();
+                        } else if smd {
+                            mask |= CompKind::Smd.bit();
+                        }
+                    }
+                    map.insert(refn, mask);
+                }
+                collect_masks(c, map);
+            }
+            _ => collect_masks(c, map),
+        }
+    }
+}
 
 #[derive(Debug, Clone, Default)]
 pub struct Outline {
@@ -14,6 +138,8 @@ pub struct Outline {
     pub max: Pt,
     /// number of additional outlines outside the main board (ignored)
     pub separate: usize,
+    /// If the outer outline is a circle: (center, radius) in board coordinates.
+    pub circle: Option<(Pt, f64)>,
 }
 
 impl Outline {
@@ -81,13 +207,36 @@ struct Xf {
     dy: f64,
     c: f64,
     s: f64,
+    sx: f64,
+    sy: f64,
 }
 
 impl Xf {
-    const ID: Xf = Xf { dx: 0.0, dy: 0.0, c: 1.0, s: 0.0 };
+    const ID: Xf = Xf { dx: 0.0, dy: 0.0, c: 1.0, s: 0.0, sx: 1.0, sy: 1.0 };
     fn apply(&self, p: Pt) -> Pt {
-        (self.dx + p.0 * self.c + p.1 * self.s, self.dy - p.0 * self.s + p.1 * self.c)
+        let (x, y) = (p.0 * self.sx, p.1 * self.sy);
+        (self.dx + x * self.c + y * self.s, self.dy - x * self.s + y * self.c)
     }
+}
+
+/// KiCad ≤ 10: `(at x y [angle])`. KiCad 11: `(transform (translate x y) (rotate a) (scale sx sy))`.
+fn footprint_xf(fp: &Sexp) -> Xf {
+    let (x, y, ang) = if let Some(at) = fp.child("at") {
+        (at.f64_at(1).unwrap_or(0.0), at.f64_at(2).unwrap_or(0.0), at.f64_at(3).unwrap_or(0.0))
+    } else if let Some(t) = fp.child("transform") {
+        let (x, y) = t.xy("translate").unwrap_or((0.0, 0.0));
+        let a = t.child("rotate").and_then(|r| r.f64_at(1)).unwrap_or(0.0);
+        (x, y, a)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let (sx, sy) = fp
+        .child("transform")
+        .and_then(|t| t.child("scale"))
+        .map(|s| (s.f64_at(1).unwrap_or(1.0), s.f64_at(2).unwrap_or(1.0)))
+        .unwrap_or((1.0, 1.0));
+    let ang = ang.to_radians();
+    Xf { dx: x, dy: y, c: ang.cos(), s: ang.sin(), sx, sy }
 }
 
 fn add(p: Pt, xf: Xf) -> Pt {
@@ -131,14 +280,8 @@ fn collect(node: &Sexp, segs: &mut Vec<Vec<Pt>>, closed: &mut Vec<Vec<Pt>>, offs
                 }
             }
             Some("footprint") => {
-                // Edge.Cuts inside footprints (e.g. cutouts): local coords, rotated by footprint angle
-                let at = n.child("at");
-                let (x, y) = at
-                    .and_then(|a| Some((a.f64_at(1)?, a.f64_at(2)?)))
-                    .unwrap_or((0.0, 0.0));
-                let ang = at.and_then(|a| a.f64_at(3)).unwrap_or(0.0).to_radians();
-                let xf = Xf { dx: x, dy: y, c: ang.cos(), s: ang.sin() };
-                collect(n, segs, closed, xf);
+                // Edge.Cuts inside footprints (e.g. cutouts): local coords, transformed by the footprint
+                collect(n, segs, closed, footprint_xf(n));
             }
             _ => {}
         }
@@ -224,7 +367,39 @@ pub fn extract_outline(root: &Sexp) -> Result<Outline, String> {
         min = (min.0.min(x), min.1.min(y));
         max = (max.0.max(x), max.1.max(y));
     }
-    Ok(Outline { loops, open, min, max, separate })
+    let circle = loops.first().and_then(|l| circle_of(l));
+    if let Some((c, r)) = circle {
+        // exact bounds of the circle (the polyline sampling can fall a hair short)
+        min = (c.0 - r, c.1 - r);
+        max = (c.0 + r, c.1 + r);
+    }
+    Ok(Outline { loops, open, min, max, separate, circle })
+}
+
+/// Detect whether a closed loop is a circle (from `gr_circle`, 4 arcs, or a fine polygon).
+fn circle_of(p: &[Pt]) -> Option<(Pt, f64)> {
+    if p.len() < 12 {
+        return None;
+    }
+    let mut min = (f64::MAX, f64::MAX);
+    let mut max = (f64::MIN, f64::MIN);
+    for &(x, y) in p {
+        min = (min.0.min(x), min.1.min(y));
+        max = (max.0.max(x), max.1.max(y));
+    }
+    let w = max.0 - min.0;
+    let h = max.1 - min.1;
+    if w <= 0.0 || (w - h).abs() > 0.05_f64.max(w * 0.003) {
+        return None;
+    }
+    let c = ((min.0 + max.0) / 2.0, (min.1 + max.1) / 2.0);
+    let r = (w + h) / 4.0;
+    let tol = 0.05_f64.max(r * 0.003);
+    if p.iter().all(|&q| (((q.0 - c.0).powi(2) + (q.1 - c.1).powi(2)).sqrt() - r).abs() <= tol) {
+        Some((c, r))
+    } else {
+        None
+    }
 }
 
 fn point_in(poly: &[Pt], p: Pt) -> bool {
@@ -239,4 +414,50 @@ fn point_in(poly: &[Pt], p: Pt) -> bool {
         j = i;
     }
     inside
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sexpr::parse;
+
+    #[test]
+    fn detects_circular_outline() {
+        let src = r#"(kicad_pcb (gr_circle (center 50 50) (end 60 50) (layer "Edge.Cuts") (stroke (width 0.05))))"#;
+        let o = extract_outline(&parse(src).unwrap()).unwrap();
+        assert_eq!(o.circle, Some(((50.0, 50.0), 10.0)));
+        assert_eq!((o.min, o.max), ((40.0, 40.0), (60.0, 60.0)));
+        assert_eq!((o.width(), o.height()), (20.0, 20.0));
+        assert!(o.open.is_empty());
+    }
+
+    #[test]
+    fn footprint_category_masks() {
+        let src = r#"(kicad_pcb
+            (footprint "R_0402" (property "Reference" "R1") (attr smd dnp))
+            (footprint "Conn_01x02" (property "Reference" "J1") (attr through_hole exclude_from_pos_files))
+            (footprint "MountHole" (property "Reference" "H1") (attr board_only exclude_from_pos_files exclude_from_bom))
+        )"#;
+        let m = footprint_masks(&parse(src).unwrap());
+        assert_eq!(m["R1"], CompKind::Smd.bit() | CompKind::Dnp.bit());
+        assert_eq!(m["J1"], CompKind::ThroughHole.bit() | CompKind::OutsidePos.bit());
+        assert_eq!(m["H1"], CompKind::Virtual.bit() | CompKind::OutsidePos.bit());
+    }
+
+    #[test]
+    fn footprint_edge_cuts_use_kicad11_transform() {
+        // a 10 x 10 mm cutout drawn inside a footprint, placed at (100 50) with a 90° rotation
+        let shape = r#"(fp_rect (start 0 0) (end 10 10) (layer "Edge.Cuts") (stroke (width 0.05)))"#;
+        for place in [
+            "(at 100 50 90)",
+            "(transform (translate 100 50) (rotate 90) (scale 1 1))",
+        ] {
+            let src = format!(r#"(kicad_pcb (footprint "Cutout" {place} {shape}))"#);
+            let o = extract_outline(&parse(&src).unwrap()).unwrap();
+            // the 90° rotation maps (0,0)-(10,10) to a 10 x 10 box anchored at (100,50)
+            assert_eq!(o.loops.len(), 1, "placement {place}: loops {:?}", o.loops);
+            assert!((o.min.0 - 100.0).abs() < 1e-6 && (o.min.1 - 40.0).abs() < 1e-6, "placement {place}: min {:?}", o.min);
+            assert!((o.max.0 - 110.0).abs() < 1e-6 && (o.max.1 - 50.0).abs() < 1e-6, "placement {place}: max {:?}", o.max);
+        }
+    }
 }
