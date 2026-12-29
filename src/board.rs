@@ -207,13 +207,36 @@ struct Xf {
     dy: f64,
     c: f64,
     s: f64,
+    sx: f64,
+    sy: f64,
 }
 
 impl Xf {
-    const ID: Xf = Xf { dx: 0.0, dy: 0.0, c: 1.0, s: 0.0 };
+    const ID: Xf = Xf { dx: 0.0, dy: 0.0, c: 1.0, s: 0.0, sx: 1.0, sy: 1.0 };
     fn apply(&self, p: Pt) -> Pt {
-        (self.dx + p.0 * self.c + p.1 * self.s, self.dy - p.0 * self.s + p.1 * self.c)
+        let (x, y) = (p.0 * self.sx, p.1 * self.sy);
+        (self.dx + x * self.c + y * self.s, self.dy - x * self.s + y * self.c)
     }
+}
+
+/// KiCad ≤ 10: `(at x y [angle])`. KiCad 11: `(transform (translate x y) (rotate a) (scale sx sy))`.
+fn footprint_xf(fp: &Sexp) -> Xf {
+    let (x, y, ang) = if let Some(at) = fp.child("at") {
+        (at.f64_at(1).unwrap_or(0.0), at.f64_at(2).unwrap_or(0.0), at.f64_at(3).unwrap_or(0.0))
+    } else if let Some(t) = fp.child("transform") {
+        let (x, y) = t.xy("translate").unwrap_or((0.0, 0.0));
+        let a = t.child("rotate").and_then(|r| r.f64_at(1)).unwrap_or(0.0);
+        (x, y, a)
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+    let (sx, sy) = fp
+        .child("transform")
+        .and_then(|t| t.child("scale"))
+        .map(|s| (s.f64_at(1).unwrap_or(1.0), s.f64_at(2).unwrap_or(1.0)))
+        .unwrap_or((1.0, 1.0));
+    let ang = ang.to_radians();
+    Xf { dx: x, dy: y, c: ang.cos(), s: ang.sin(), sx, sy }
 }
 
 fn add(p: Pt, xf: Xf) -> Pt {
@@ -257,14 +280,8 @@ fn collect(node: &Sexp, segs: &mut Vec<Vec<Pt>>, closed: &mut Vec<Vec<Pt>>, offs
                 }
             }
             Some("footprint") => {
-                // Edge.Cuts inside footprints (e.g. cutouts): local coords, rotated by footprint angle
-                let at = n.child("at");
-                let (x, y) = at
-                    .and_then(|a| Some((a.f64_at(1)?, a.f64_at(2)?)))
-                    .unwrap_or((0.0, 0.0));
-                let ang = at.and_then(|a| a.f64_at(3)).unwrap_or(0.0).to_radians();
-                let xf = Xf { dx: x, dy: y, c: ang.cos(), s: ang.sin() };
-                collect(n, segs, closed, xf);
+                // Edge.Cuts inside footprints (e.g. cutouts): local coords, transformed by the footprint
+                collect(n, segs, closed, footprint_xf(n));
             }
             _ => {}
         }
@@ -425,5 +442,22 @@ mod tests {
         assert_eq!(m["R1"], CompKind::Smd.bit() | CompKind::Dnp.bit());
         assert_eq!(m["J1"], CompKind::ThroughHole.bit() | CompKind::OutsidePos.bit());
         assert_eq!(m["H1"], CompKind::Virtual.bit() | CompKind::OutsidePos.bit());
+    }
+
+    #[test]
+    fn footprint_edge_cuts_use_kicad11_transform() {
+        // a 10 x 10 mm cutout drawn inside a footprint, placed at (100 50) with a 90° rotation
+        let shape = r#"(fp_rect (start 0 0) (end 10 10) (layer "Edge.Cuts") (stroke (width 0.05)))"#;
+        for place in [
+            "(at 100 50 90)",
+            "(transform (translate 100 50) (rotate 90) (scale 1 1))",
+        ] {
+            let src = format!(r#"(kicad_pcb (footprint "Cutout" {place} {shape}))"#);
+            let o = extract_outline(&parse(&src).unwrap()).unwrap();
+            // the 90° rotation maps (0,0)-(10,10) to a 10 x 10 box anchored at (100,50)
+            assert_eq!(o.loops.len(), 1, "placement {place}: loops {:?}", o.loops);
+            assert!((o.min.0 - 100.0).abs() < 1e-6 && (o.min.1 - 40.0).abs() < 1e-6, "placement {place}: min {:?}", o.min);
+            assert!((o.max.0 - 110.0).abs() < 1e-6 && (o.max.1 - 50.0).abs() < 1e-6, "placement {place}: max {:?}", o.max);
+        }
     }
 }

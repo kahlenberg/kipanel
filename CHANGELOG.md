@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.1.1
+
+- Fixed: panel export with KiCad 11 boards stacked every copy's footprints on the original board, because KiCad 11 stores a footprint position as `(transform (translate x y) (rotate a) (scale sx sy))` instead of `(at x y angle)`; both forms are now shifted and rotated, so each copy gets its own footprints (and references like `R1_2`)
+- Fixed: cutouts (Edge.Cuts) inside footprints now follow the KiCad 11 `transform` placement when the outline is read
+
 ## 1.1.0
 
 - 3D 预览新增与 KiCad 3D 查看器一致的元件显示开关：通孔 / 贴片 / 虚拟（虚设）/ POS 文件外 / DNP 模型，可单独隐藏或一键全部显示/隐藏；支持同一封装属于多个类别（如贴片 + DNP）
