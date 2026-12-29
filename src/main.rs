@@ -1712,6 +1712,13 @@ impl eframe::App for App {
                         if ui.button(if zh { "关闭" } else { "Close" }).clicked() {
                             close_clicked = true;
                         }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!("KiPanel v{}", env!("CARGO_PKG_VERSION")))
+                                    .small()
+                                    .color(MUTED),
+                            );
+                        });
                     });
                 });
             if let Some(p) = chosen {

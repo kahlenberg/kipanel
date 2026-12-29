@@ -42,7 +42,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: kipanel-pcm-${{ matrix.platform }}
-          path: dist/kipanel-pcm-${{ matrix.platform }}.zip
+          path: dist/kipanel-*-pcm-${{ matrix.platform }}.zip
           if-no-files-found: error
 
       # pushing a tag like v1.0.0 publishes the zips as a GitHub release
@@ -50,5 +50,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/kipanel-pcm-${{ matrix.platform }}.zip
+          files: dist/kipanel-*-pcm-${{ matrix.platform }}.zip
           generate_release_notes: true
