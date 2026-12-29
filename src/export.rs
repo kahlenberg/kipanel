@@ -103,7 +103,11 @@ fn transform_abs_in(n: &mut Sexp, xf: &Xform, angled: bool) {
     }
 }
 
-/// footprints: only the footprint position is absolute; child angles are absolute too
+/// footprints: only the footprint position is absolute; child angles are absolute too.
+///
+/// KiCad ≤ 10 stores the position as `(at x y [angle])`.
+/// KiCad 11 stores it as `(transform (translate x y) (rotate angle) (scale sx sy))`.
+/// Both forms are handled; whichever is present gets shifted and rotated.
 fn transform_footprint(fp: &mut Sexp, xf: &Xform) {
     let r = xf.rot();
     let Some(children) = fp.children_mut() else { return };
@@ -112,12 +116,35 @@ fn transform_footprint(fp: &mut Sexp, xf: &Xform) {
     });
     for c in children.iter_mut() {
         match c.name() {
+            // KiCad ≤ 10: (at x y [angle])
             Some("at") => {
                 if let (Some(x), Some(y)) = (c.f64_at(1), c.f64_at(2)) {
                     let (nx, ny) = xf.pt((x, y));
                     c.set(1, Sexp::num(nx));
                     c.set(2, Sexp::num(ny));
                     rotate_at(c, r);
+                }
+            }
+            // KiCad 11: (transform (translate x y) (rotate a) (scale sx sy))
+            Some("transform") => {
+                if let Some(v) = c.children_mut() {
+                    for sub in v.iter_mut() {
+                        match sub.name() {
+                            Some("translate") => {
+                                if let (Some(x), Some(y)) = (sub.f64_at(1), sub.f64_at(2)) {
+                                    let (nx, ny) = xf.pt((x, y));
+                                    sub.set(1, Sexp::num(nx));
+                                    sub.set(2, Sexp::num(ny));
+                                }
+                            }
+                            Some("rotate") => {
+                                if let Some(a) = sub.f64_at(1) {
+                                    sub.set(1, Sexp::num(norm_angle(a + r)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
             Some("pad" | "property" | "fp_text" | "fp_text_box") => {
